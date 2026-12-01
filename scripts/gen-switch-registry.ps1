@@ -153,6 +153,9 @@ $overrides = @{
   TOOL_CONSTRAINT = $useropt; VCVARS = $useropt
   TP_DEVSYNC = "stays: a user option (README.md advertises it)"
 }
+# (item 7's opt-in forms: each branch's own switches, decided with its check, bit for bit or KL against f32)
+$item7 = "decide in item 7: an opt-in form, kept or deleted with its check"
+foreach ($k in @("INK_CHUNK_AUTO")) { $overrides[$k] = $item7 }  # (fix/ink-chunk-igpu-r)
 $rows = New-Object System.Collections.ArrayList
 $none = 0
 $guard = @()  # (a switch users set whose fate would drop it)

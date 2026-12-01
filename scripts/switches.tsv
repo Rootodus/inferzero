@@ -192,6 +192,7 @@ ARC_HOST_GEMV_MB	the host CPU	yes	docs	catalog + tuner
 ARC_HOST_KEEP_GB	memory and the memory plan	no	kind,userdoc	stays: a user option
 ARC_HOST_WEIGHTS_GB	memory and the memory plan	no	kind,test	registry row
 ARC_IGNORE_HANG	the failsafe	no	kind,userdoc	stays: the failsafe
+ARC_INK_CHUNK_AUTO	a model's own path: Inkling 2	yes	none	decide in item 7: an opt-in form, kept or deleted with its check
 ARC_INK_DUMP	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_INK_F32SG	a model's own path: Inkling 2	yes	docs	retire (after the pilot)
 ARC_INK_FUSE	a model's own path: Inkling 2	yes	test	stays hidden: test / log / profile
