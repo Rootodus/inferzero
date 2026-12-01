@@ -1,10 +1,13 @@
 // The hang marker's probe decision (src/gpu_fail.h probe_allowed / probe_clears, #114), host only: which markers a
 // probe may clear (a hang or a lost device on a discrete card under Linux, the card named), and that a failed probe
-// never clears. The probe itself needs a discrete card under Linux (zero/clrt.h hang_probe): proven by a user's run.
+// never clears; and the marker's bytes= line, written in a temporary data folder. The probe itself needs a discrete
+// card under Linux (zero/clrt.h hang_probe): proven by a user's run.
 // Build: .\build.ps1 tests\test_hang_probe.cpp   Run: .\bin\test_hang_probe.exe   (prints ALL OK)
 #include "../src/log.h"
 #include "../src/gpu_fail.h"
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <string>
 
@@ -48,6 +51,28 @@ int main() {
   M other = b60;
   other["kind"] = "error";
   CHECK(!probe_allowed(other, true));
+
+  // the marker's bytes= (Engine::run stores each launch's bytes, 0 when unknown): written when known, absent when 0.
+  // In a data folder of its own (ARC_DATA_DIR, set before the first app_dir call), never the user's marker
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("iz-test-hang-" + std::to_string(plat::process_id()));
+  fs::create_directories(dir);
+#ifdef _WIN32
+  _putenv_s("ARC_DATA_DIR", dir.string().c_str());
+#else
+  setenv("ARC_DATA_DIR", dir.string().c_str(), 1);
+#endif
+  CHECK(fs::path(gpufail::marker_path()).parent_path() == dir);
+  M kv;
+  gpufail::last_bytes.store(62691328);
+  CHECK(gpufail::write_marker(gpufail::Hang, "gemm_up"));
+  CHECK(gpufail::read_marker(kv) && kv["bytes"] == "62691328" && kv["kernel"] == "gemm_up");
+  kv.clear();
+  gpufail::last_bytes.store(0);  // (a launch whose bytes are not known: no stale figure)
+  CHECK(gpufail::write_marker(gpufail::Lost, "attn_decode"));
+  CHECK(gpufail::read_marker(kv) && !kv.count("bytes") && kv["kind"] == "lost");
+  std::error_code ec;
+  fs::remove_all(dir, ec);
   if (fails) { printf("%d failed\n", fails); return 1; }
   printf("ALL OK\n");
   return 0;

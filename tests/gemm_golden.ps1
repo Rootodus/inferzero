@@ -15,7 +15,9 @@
 #   fusion   each fused form switched off or on: ARC_H8_NORM=0, ARC_H8_REUSE=0, ARC_H8_SWI=0, ARC_GEMV_GU=1, ARC_GDN_FUSE2=1
 #            (dense), ARC_GDN_FUSE=0 (Qwen), ARC_INK_FUSE=0 (Inkling), the experts without moe_rg (MoE): must equal base.
 #            The "form" column says whether the fused form ran (ARC_GEMM_PLAN=1 on the base and fusion rows): a row
-#            whose form was not taken proves nothing. Also "switch ARC_BATCH=64" (command-list batching, not a fusion)
+#            whose form was not taken proves nothing. A row that turns a form off runs only where the base run took
+#            that form (H8's norm and SwiGLU forms: the 4B on the laptop, discrete H8 cards); elsewhere it is a SKIP
+#            with that reason. Also "switch ARC_BATCH=64" (command-list batching, not a fusion)
 #   option   the options page's ARC_H8=0: its own hash (another path, other numbers)
 #   depth    generation at depth (the user, 2026-11-28): the fixed prompt's own tokens (runz --dump-ids) repeated and cut
 #            from the front to 4, 512 and 4,096 tokens (so each ends where the text ends, mid-sentence), then 64 generated tokens, every step hashed: their own hashes. With -Long also
@@ -30,6 +32,19 @@
 #            (it moves with the driver and the free memory: a CHANGED there names both lengths).
 #            -DepthLengths 32768,limit: only those lengths (a second look at a -Long run, with -Baseline: the other
 #            depth rows are then not GONE)
+#   dflash   base with a DFlash2 drafter (--dflash: z-lab's for the 27B, incoai's for the 35B-A3B, from the HF cache):
+#            must equal the mtp kind's row of the same run (verification's logits do not depend on the drafter);
+#            "taken" when the drafter loaded and drafts were made
+#   dspark   base with Inkling 2's DSpark drafter (--dspark dspark-Inkling-2-Mini-*.gguf from the HF cache): its own hash;
+#            "taken" when drafts were made
+#   npu      2,304 of the fixed prompt's ids in one chunk (the NPU takes chunks of 2,048 rows and more), 16 generated,
+#            with the NPU computing part of the chunk (--npu on: the 27B, Meteor Lake's NPU): its own hash; "taken" when
+#            the engine says the NPU ran (a machine without the NPU: NOT TAKEN, the row proves nothing)
+# -Tiny: also the tiny models of tools/make_tiny_deepseek41.cpp and make_tiny_inkling2.cpp (design 6.0a point 3: golden
+#   rows on the laptop for models it lacks), made into %TEMP%\inferzero-golden-tiny (again when the generator's exe is
+#   newer): DeepSeek-V4.1 as made and with Unsloth's types (--unsloth), Inkling 2 as made and with ggml-org's
+#   (--ggml-org). Their kinds: base (a fixed 100-token id prompt in chunks of 32, their vocabulary has no text), short
+#   and fusion. Needs bin\make_tiny_deepseek41.exe and bin\make_tiny_inkling2.exe (.\build.ps1 tools\make_tiny_*.cpp).
 # Writes <Out>\results.tsv (model, kind, expect, hash, status, form, seconds, note) and prints each row; exit 1 when any
 # row is DIFFERS (a path that must equal base does not), CHANGED (a hash unlike the baseline's), SHORT (it generated
 # fewer than its 16 tokens: the end-of-text token came first, so less was checked), FAIL, ERROR, or, with -Baseline,
@@ -48,6 +63,7 @@ param(
   [int]$TimeoutS = 1500,
   [switch]$Long,
   [string[]]$DepthLengths = @(),
+  [switch]$Tiny,
   [switch]$List
 )
 $ErrorActionPreference = "Stop"
@@ -55,7 +71,7 @@ $root = Split-Path $PSScriptRoot -Parent
 $runz = Join-Path $root "bin\runz.exe"
 $guard = Join-Path $root "bench\gpu_guard.ps1"
 $prompt = Join-Path $PSScriptRoot "gemm_golden_prompt.txt"
-$allKinds = @("base", "short", "mtp", "slots", "host", "tp2", "tp3", "layer", "fusion", "option", "depth")
+$allKinds = @("base", "short", "mtp", "slots", "host", "tp2", "tp3", "layer", "fusion", "option", "depth", "dflash", "dspark", "npu")
 $depthShort = @(4, 512, 4096)
 $depthLong = @(16384, 32768, 65536, 131072)
 $depthSplit = @(512, 4096, 16384)  # (the lengths the splits run at; 16,384 with -Long only)
@@ -78,17 +94,55 @@ if ($Models.Count -eq 0) {
     if ($f) { $Models += $f.FullName } else { $notFound += $n; Write-Host "gemm_golden: model not found in the HF cache: $n" }
   }
 }
+# -Tiny: the tiny models, made once (again when the generator is newer than the file); no GPU
+if ($Tiny) {
+  $tdir = Join-Path $env:TEMP "inferzero-golden-tiny"
+  New-Item -ItemType Directory -Force $tdir | Out-Null
+  foreach ($t in @(@("make_tiny_deepseek41", "tiny-deepseek41.gguf", @()), @("make_tiny_deepseek41", "tiny-deepseek41-unsloth.gguf", @("--unsloth")),
+                   @("make_tiny_inkling2", "tiny-inkling2.gguf", @()), @("make_tiny_inkling2", "tiny-inkling2-ggml-org.gguf", @("--ggml-org")))) {
+    $exe = Join-Path $root "bin\$($t[0]).exe"
+    if (-not (Test-Path $exe)) { throw "-Tiny: bin\$($t[0]).exe not built (.\build.ps1 tools\$($t[0]).cpp)" }
+    $f = Join-Path $tdir $t[1]
+    if (-not (Test-Path $f) -or (Get-Item $f).LastWriteTime -lt (Get-Item $exe).LastWriteTime) {
+      $eap = $ErrorActionPreference
+      $ErrorActionPreference = "Continue"
+      $o = & $exe $f @($t[2]) 2>&1 | Out-String
+      $ErrorActionPreference = $eap
+      if ($LASTEXITCODE -ne 0 -or -not (Test-Path $f)) { throw "-Tiny: $($t[0]) $($t[2] -join ' ') failed: $o" }
+    }
+    $Models += $f
+  }
+}
 if ($Models.Count -eq 0) { throw "no models: give -Models a.gguf,b.gguf" }
 
-# what a model is, from its file name (the test set's files): MoE, Inkling 2, an MTP block
+# the drafters in the Hugging Face cache (the first file of that name under a repository's folder), or ""
+function Find-Hub([string]$repo, [string]$filter) {
+  $d = Join-Path $env:USERPROFILE ".cache\huggingface\hub\$repo"
+  if (-not (Test-Path $d)) { return "" }
+  $f = Get-ChildItem -Path $d -Recurse -Filter $filter -ErrorAction SilentlyContinue | Select-Object -First 1
+  return $(if ($f) { $f.FullName } else { "" })
+}
+# what a model is, from its file name (the test set's files): MoE, Inkling 2, an MTP block, a tiny model; its drafters
 function Get-ModelKind([string]$m) {
   $n = [IO.Path]::GetFileName($m)
   $ink = $n -match "Inkling"
+  $tiny = $n -match "^tiny-"
+  $dfl = ""
+  if (-not $tiny) {
+    # (DFlash2 takes the drafter's folder: the one holding its model.safetensors)
+    $s = $(if ($n -match "27B") { Find-Hub "models--z-lab--Qwen3.8-27B-DFlash2" "model.safetensors" }
+           elseif ($n -match "35B-A3B") { Find-Hub "models--incoai--Qwen3.6-35B-A3B-DFlash2" "model.safetensors" } else { "" })
+    if ($s) { $dfl = Split-Path $s -Parent }
+  }
   return @{
     name = $n
+    tiny = $tiny
     inkling = $ink
     moe = $ink -or ($n -match "A3B|A4B|Flash-Next|DeepSeek")
-    mtp = (-not $ink) -and ($m -match "MTP|mtp")  # (the path: unsloth's MTP files say it in their folder's name)
+    mtp = (-not $ink) -and (-not $tiny) -and ($m -match "MTP|mtp")  # (the path: unsloth's MTP files say it in their folder's name)
+    dflash = $dfl
+    dspark = $(if ($ink -and -not $tiny) { Find-Hub "models--unsloth--Inkling-2-Mini-GGUF" "dspark-Inkling-2-Mini-*.gguf" } else { "" })
+    npu = (-not $tiny) -and ($n -match "27B")  # (the NPU's setup: the 27B, runz --npu's "on")
   }
 }
 # the depth lengths this invocation runs (numbers, and "limit")
@@ -103,9 +157,29 @@ function Get-DepthLens {
 # the runs of one kind on one model: name, runz arguments (after the model), environment, expectation
 function Get-Runs([hashtable]$mk, [string]$kind) {
   $long = @("--text-file", $prompt, "--chunk", "512", "--n", "16")
+  # (a tiny model: no text vocabulary, so a fixed prompt of 100 ids below its 500-token vocabulary, in chunks of 32 so
+  #  that it takes the prompt path several times; its kinds are base, short and fusion)
+  if ($mk.tiny) {
+    if (@("base", "short", "fusion") -notcontains $kind) { return , @() }
+    $long = @("--tokens", ((0..99 | ForEach-Object { 3 + ($_ * 37) % 491 }) -join ","), "--chunk", "32", "--n", "16")
+  }
   switch ($kind) {
+    # (DFlash2's output must equal the MTP block's, the mtp row's of this run: verification's logits do not depend on
+    #  the drafter (2026-12-01: the 27B and the 35B-A3B equal, with 11 and 12 drafts); taken when DFlash2 loaded and
+    #  drafts were made, not on its load line alone; the Researcher's review)
+    "dflash" { if ($mk.dflash) { return , @(@{ id = "dflash"; args = $long + @("--dflash", $mk.dflash); env = @{}; expect = "mtp"; taken = '(?s)DFlash2 drafter: .*MTP: [1-9][0-9]* drafts' }) } }
+    "dspark" { if ($mk.dspark) { return , @(@{ id = "dspark"; args = $long + @("--dspark", $mk.dspark); env = @{}; expect = "-"; taken = 'MTP: [1-9][0-9]* drafts' }) } }
+    # (the NPU takes chunks of 2,048 rows and more only: the fixed prompt's ~1,100 tokens in chunks of 512 set it up
+    #  and never ran it, a row equal to base that proved nothing (2026-12-01). So 2,304 of the prompt's ids, made as a
+    #  depth row's (Resolve-Depth), in one chunk; "taken" only when the engine says the NPU ran)
+    "npu" { if ($mk.npu) { return , @(@{ id = "npu"; args = @("--chunk", "2304", "--n", "16", "--npu", "on"); env = @{}; expect = "-"; depth = 2304; n = 16; taken = 'ARC_NPU: [1-9][0-9]* NPU runs' }) } }
     "base" { return , @(@{ id = "base"; args = $long; env = @{}; expect = "-" }) }
-    "short" { return , @(@{ id = "short"; args = @("--tokens", "1,2,3,4", "--n", "16"); env = @{}; expect = "-" }) }
+    "short" {
+      # (a tiny model: the base prompt's first 4 ids; with 1,2,3,4 tiny-deepseek41 wrote its end-of-text token after
+      #  11 tokens, a SHORT row, 2026-12-01)
+      $ids = $(if ($mk.tiny) { "3,40,77,114" } else { "1,2,3,4" })
+      return , @(@{ id = "short"; args = @("--tokens", $ids, "--n", "16"); env = @{}; expect = "-" })
+    }
     "mtp" { if ($mk.mtp) { return , @(@{ id = "mtp"; args = $long + @("--mtp"); env = @{}; expect = "-" }) } }
     "slots" { if (-not $mk.inkling) { return , @(@{ id = "slots"; args = @("--text-file", $prompt, "--slots-check", "--n", "16"); env = @{}; expect = "ok" }) } }
     "host" { if (-not $mk.moe) { return , @(@{ id = "host"; args = $long; env = @{ ARC_HOST_WEIGHTS_GB = "1" }; expect = "base" }) } }
@@ -126,7 +200,7 @@ function Get-Runs([hashtable]$mk, [string]$kind) {
                  @(@{ ARC_GDN_FUSE2 = "1" }, '-DGDN_FUSE2', "row"))
       }
       # (the DeltaNet conv + state update and the gates in the recurrence: every Qwen model, the 35B's too)
-      if (-not $mk.inkling) { $sw += , @(@{ ARC_GDN_FUSE = "0" }, '-DFUSE_GATES|-DCONV_UPD', "base") }
+      if (-not $mk.inkling -and $mk.name -notmatch "deepseek") { $sw += , @(@{ ARC_GDN_FUSE = "0" }, '-DFUSE_GATES|-DCONV_UPD', "base") }
       # (Inkling's controller gain + forget + apply in one launch)
       if ($mk.inkling) { $sw += , @(@{ ARC_INK_FUSE = "0" }, '-> ink_ctrl_fused ', "base") }
       # (the experts without moe_rg: on the 35B every chunk then takes decode + GEMM (moe_gemm), which moe_rg says it
@@ -313,11 +387,13 @@ try {
 foreach ($m in $Models) {
   $mk = Get-ModelKind $m
   $baseHash = ""
+  $mtpHash = ""
   $baseLog = ""
   $depthHash = @{}
   $depthGib = @{}  # (each one-GPU depth run's GPU buffers, GiB)
   # (base first: the kinds that must equal it compare with this run's)
-  $order = @("base") + @($Kinds | Where-Object { $_ -ne "base" })
+  # (in the kinds' own order whatever -Kinds says: mtp before dflash, which must equal it)
+  $order = @("base") + @($allKinds | Where-Object { $_ -ne "base" -and $Kinds -contains $_ })
   foreach ($k in $order) {
     if ($k -eq "base" -and $Kinds -notcontains "base" -and -not ($Kinds | Where-Object { @("host", "layer", "fusion") -contains $_ })) { continue }
     foreach ($r in (Get-Runs $mk $k)) {
@@ -350,6 +426,16 @@ foreach ($m in $Models) {
         # (a long prompt: about 20 tokens a second at least, the 27B's 163,840 near the end of its context)
         $tmo = [math]::Max($TimeoutS, 600 + [int]($L / 20))
       }
+      # (a row that turns a fused form off runs only where that form is on, the base run having taken it: elsewhere it
+      #  equals base and proves nothing (the night of 2026-12-01: ARC_H8_NORM=0 on the 9B and the 27B, ARC_H8_SWI=0 on
+      #  the 27B, not the laptop's default there). A SKIP with that reason, not a failure; the Researcher's review)
+      if ($r.ContainsKey("form") -and $r.form -and $r.formOn -eq "base" -and $baseLog) {
+        $planBase = (($baseLog -split "`r?`n") | Where-Object { $_ -match 'gemm-plan:' }) -join "`n"
+        if ($planBase -notmatch $r.form) {
+          Add-Skip $mk $r "the form is not on for this model on this GPU (the base run did not take it): nothing to switch off" $false
+          continue
+        }
+      }
       if ($r.id -ne "slots") { $a += @("--dump-logits", $dump) }
       if (Test-Path $dump) { Remove-Item $dump }  # (a dump left by an earlier run must not pass for this run's)
       # (the base and fusion rows log their kernels (ARC_GEMM_PLAN=1, logging only: the logits are the same), so a
@@ -380,6 +466,8 @@ foreach ($m in $Models) {
         $form = $(if ($r.formOn -eq "row") { if ($inRow) { "taken" } else { "NOT TAKEN" } }
                   else { if ($inBase -and -not $inRow) { "taken" } else { "NOT TAKEN" } })
       }
+      # (a drafter's or the NPU's row: did its path run, from its own start line)
+      if ($r.ContainsKey("taken")) { $form = $(if ($o -match $r.taken) { "taken" } else { "NOT TAKEN" }) }
       $sec = [math]::Round(((Get-Date) - $t0).TotalSeconds)
       [IO.File]::WriteAllText($log, $o, (New-Object Text.UTF8Encoding $false))
       $hash = ""
@@ -399,12 +487,17 @@ foreach ($m in $Models) {
         if (-not $hash -or $code -ne 0 -or $gen -lt 0) { $status = "ERROR" }
         elseif ($gen -lt $want) { $status = "SHORT" }
         elseif ($r.expect -eq "base") { $status = $(if ($hash -eq $baseHash) { "ok" } else { "DIFFERS" }) }
+        elseif ($r.expect -eq "mtp") {
+          # (the mtp row of this run, when it ran: else recorded, compared with the baseline only)
+          if ($mtpHash) { $status = $(if ($hash -eq $mtpHash) { "ok" } else { "DIFFERS" }) } else { $note = "no mtp row in this run to equal" }
+        }
         elseif ($r.expect -like "depth *") {
           # (a split at depth that must equal the same length on one GPU)
           $status = $(if ($depthHash.ContainsKey($r.expect) -and $hash -eq $depthHash[$r.expect]) { "ok" } else { "DIFFERS" })
         }
       }
       if ($r.id -eq "base" -and $status -ne "ERROR") { $baseHash = $hash }
+      if ($r.id -eq "mtp" -and $status -ne "ERROR") { $mtpHash = $hash }
       if ($r.id -like "depth *" -and $r.expect -eq "-" -and $status -ne "ERROR") { $depthHash[$r.id] = $hash }
       if ($r.id -match '^depth \d+$' -and $o -match 'GPU buffers ([\d.]+) GiB') { $depthGib[$r.id] = [double]$Matches[1] }
       $key = $mk.name + "|" + $r.id
@@ -453,5 +546,5 @@ $head = @("# tests/gemm_golden.ps1, $(Get-Date -Format 'yyyy-MM-dd HH:mm'), comm
           "model`tkind`texpect`thash`tstatus`tform`tseconds`tnote")
 $res = Join-Path $Out "results.tsv"
 [IO.File]::WriteAllText($res, (($head + $rows) -join "`n") + "`n", (New-Object Text.UTF8Encoding $false))
-Write-Host "gemm_golden: $($rows.Count) runs, $bad not ok, $notTaken fusion rows whose form did not run (no proof); $res"
+Write-Host "gemm_golden: $($rows.Count) runs, $bad not ok, $notTaken rows whose form or path did not run (no proof); $res"
 if ($bad -gt 0) { exit 1 }

@@ -31,6 +31,7 @@
 | `gdn_conv` | 125H, the laptop (Xe-LPG) | 1,024-1,600 | - | laptop |
 | `gdn_conv` | 140T (Xe-LPG+) | 1,024-1,600 | 2 | #5 |
 | `gemv_mt` | Pro B70 (Xe2-HPG) | 1,024-1,600 | 4 | #101 |
+| `h8r_act` | 125H, the laptop (Xe-LPG) | 1,600 | - | laptop, with ARC_H8_Q2=1 |
 | `moe_gateup_q` | 125H, the laptop (Xe-LPG) | 96-1,600 | - | laptop |
 | `moe_gateup_q` | 140T (Xe-LPG+) | 96-1,536 | 9 | #5 |
 | `attn_gate_h8r` | A380 (Xe-HPG) | 1,344 | 2 | #99 |

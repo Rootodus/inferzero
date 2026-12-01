@@ -5,13 +5,16 @@
 param([string]$Out = "docs\routes.md")
 $ErrorActionPreference = "Stop"
 $utf8 = New-Object Text.UTF8Encoding $false
-# every kernel: zero/kernels/*.cl, plus the engine's inline ones
+# every kernel: zero/kernels/*.cl, plus the inline ones in the engine's headers (zero/**/*.h, as
+# tests/test_route_table.ps1 reads them); a kernel defined more than once in a file (under #if) is one row
 $rows = New-Object System.Collections.ArrayList
+$seen = @{}
+function Add-Row([string]$file, [string]$k) { if (-not $seen.ContainsKey("$file|$k")) { $seen["$file|$k"] = $true; [void]$rows.Add(@($file, $k)) } }
 foreach ($f in Get-ChildItem zero\kernels\*.cl) {
-  foreach ($m in Select-String -Path $f.FullName -Pattern '^\s*__kernel\s+void\s+(\w+)') { [void]$rows.Add(@($f.Name, $m.Matches[0].Groups[1].Value)) }
+  foreach ($m in Select-String -Path $f.FullName -Pattern '^\s*__kernel\s+void\s+(\w+)' -Encoding UTF8) { Add-Row $f.Name $m.Matches[0].Groups[1].Value }
 }
-foreach ($f in @("zero\engine.h", "zero\npu\engine_npu.h")) {
-  foreach ($m in Select-String -Path $f -Pattern '__kernel\s+void\s+(\w+)') { [void]$rows.Add(@(((Split-Path $f -Leaf) + " (inline)"), $m.Matches[0].Groups[1].Value)) }
+foreach ($f in Get-ChildItem zero -Recurse -Filter *.h) {
+  foreach ($m in Select-String -Path $f.FullName -Pattern '__kernel\s+void\s+(\w+)' -Encoding UTF8) { Add-Row ($f.Name + " (inline)") $m.Matches[0].Groups[1].Value }
 }
 # destination rules: (file regex, kernel regex) -> turn | destination | checked by
 $rules = @(
@@ -45,6 +48,7 @@ $rules = @(
   @('^ops_inkling\.cl$', '.', 'item 7 (Inkling)', 'Inkling''s chain: mixes, norms, convs as prologue / epilogue, attention and controller as their own kernels or GEMMs', 'golden Inkling'),
   @('^ops_ds41\.cl$', '.', 'Phase 3: DeepSeek-V4.1', 'its attention, compressor, indexer and Engram stay its own kernels; the mix as prologue', 'tiny DeepSeek model (make_tiny_deepseek41), contributor'),
   @('^tp\.cl$', '.', 'with each model''s split (3.15)', 'the device sum post-op (generation and prompt forms)', 'golden tp2 / tp3 / layer under ARC_TP_SIM; contributors with several GPUs'),
+  @('^engine\.h \(inline\)$', '^probe$', '-', 'stays: the int8 peak probe (`Engine::int8_tops`, DP4a and XMX forms)', '-'),
   @('^engine\.h \(inline\)$', '.', '-', 'stays: the bandwidth probe', '-'),
   @('^engine_npu\.h \(inline\)$', '.', 'Phase 2 (the 27B''s `mtl-npu` setup)', 'the `npu` strategy''s helpers; follow the W8 layout if the loaders change it', 'laptop (Meteor Lake NPU), golden with the NPU on')
 )

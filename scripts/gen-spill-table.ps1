@@ -14,8 +14,9 @@ $card = @{
   "#106" = "A770 (Xe-HPG)"; "#114" = "Pro B60 (Xe2-HPG)"; "#115" = "Pro B50 (Xe2-HPG)"
 }
 # (the laptop's own: Phase 0's E runs, 2026-12-01, the 125H's Xe-LPG on driver 9175; the plan's item 8)
+# (a third element: the launcher option the form takes, found by the kit's step S, 2026-12-01: not a default form)
 $laptop = @(@("moe_gateup_q", 1600), @("moe_gateup_q", 96), @("moe_down_q", 1248), @("moe_down_q", 128), @("moe_rg", 768),
-  @("gdn_conv", 1600), @("gdn_conv", 1024), @("attn_prep", 224))
+  @("gdn_conv", 1600), @("gdn_conv", 1024), @("attn_prep", 224), @("h8r_act", 1600, "ARC_H8_Q2=1"))
 $rows = New-Object System.Collections.ArrayList
 $seen = @{}
 foreach ($n in @(gh issue list --state all --limit 500 --json number --jq '.[].number')) {
@@ -34,7 +35,8 @@ foreach ($n in @(gh issue list --state all --limit 500 --json number --jq '.[].n
   }
 }
 foreach ($x in $laptop) {
-  [void]$rows.Add([pscustomobject]@{ issue = "laptop"; card = "125H, the laptop (Xe-LPG)"; kernel = $x[0]; bytes = $x[1]; opts = "" })
+  $src = $(if ($x.Count -gt 2) { "laptop, with $($x[2])" } else { "laptop" })
+  [void]$rows.Add([pscustomobject]@{ issue = $src; card = "125H, the laptop (Xe-LPG)"; kernel = $x[0]; bytes = $x[1]; opts = "" })
 }
 if ($Raw) {
   $r = ($rows | ForEach-Object { "$($_.issue)`t$($_.card)`t$($_.kernel)`t$($_.bytes)`t$($_.opts)" }) -join "`n"

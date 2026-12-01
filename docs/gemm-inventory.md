@@ -797,6 +797,28 @@ the first site's code, where the default usually is; **Class**, from the three l
 - **Data:** `H-sites.tsv` (every site, with its function and the three lists) and `H-switches.tsv` / `H-unlisted.tsv`
   in the inventory's data folder; `scripts\gen-switch-list.ps1`'s `src/arc_switches.h` holds every name any program reads
   (serverz marks an unknown one at start).
+- **The registry's first step (2026-12-01, design 6.0a point 2):** `scripts/switches.tsv`, written by
+  `scripts\gen-switch-registry.ps1` and checked by `tests\test_switch_registry.ps1`, has all 361 switches with a kind,
+  whether it steers a form, the lists it is in, and a fate:
+  - 121 "catalog + tuner";
+  - 74 "decide in Phase 1" (they steer a form, but are in no list);
+  - 62 "stays hidden" (tests, logs and profiles);
+  - 50 "registry row" (memory, splits, drafting and a model's own settings);
+  - 30 "decide: named nowhere";
+  - 15 "stays: a user option";
+  - 9 "stays: the failsafe".
+
+  Its `steers` column is the wider set this table missed: **80 more switches that pick a form**, listed below. Their
+  read sites are added to this table when Phase 1 reads them:
+  - attention: `ATTN_DEC_*`, `ATTN_FX*`, `ATTN_XMX`, `FA_*`, `QWEN_DSPLIT*`, `QWEN_DS_S`, `QWEN_PS`;
+  - DeltaNet: `GDN_CHUNK`, `GDN_FUSE`, `GDN_FUSE2`, `GDN_L1PF`, `GDN_PF`, `CONV_GRF`;
+  - the encoders' GEMMs: `WH_*` (5), `VIT_F32`, `VIT_Q2`, `ASR_Q2`, `VIS_LM*`;
+  - the head: `HEAD_Q`, `HEAD_Q4`, `GEMV_GRF`;
+  - the prompt GEMMs: `GEMM_2D`, `GEMM_2D_PF`, `GPREP_GRF`, `TIGHT_SMALL`, `WIDE_ROWS`, `CT`, `VCG`, `VGDEFS`, `VWGY`;
+  - XMX: `X8_W`, `ARDEFS`, `ARSG`, `ARG_CACHE`;
+  - the experts: `XALL`, `XDEEP_MIN`;
+  - a model's own forms: Flash Next's `FN_*`, `HC_*`, `HCF_*`, `QSA*`; DeepSeek's `DS_*`; Gemma 4's `G4_ATT8`,
+    `G4_KF16`; `Q3_KF32`.
 
 | Switch | Read in | Sets | Steers | Default where | Class |
 |---|---|---|---|---|---|
@@ -1002,9 +1024,18 @@ kernel, its file and its host references) in the inventory's data folder.
 
 ## J. The contributor kit
 
-`bench/contrib_kit.ps1` / `.sh`, through `gpu_guard`, 10-20 minutes, one file to attach:
+`bench/contrib_kit.ps1` / `.sh`, through `gpu_guard` (the 4B with `-Quick` 282 s on the 125H, step S about 1.5
+minutes of it; more for larger models, one load a set of step S), one file to attach:
 - the device, driver and release;
 - A's plan log;
+- **P, the proof** (2026-12-01, design 6.0a): the SHA-256 hashes (16 hex digits, as `tests/gemm_golden.ps1` writes
+  them) of `--dump-logits` for the golden prompts' base and short runs, with the tokens generated, and `gemm_check
+  --quick`'s summary and its FAIL / ERROR / differs cases. A contributor's hashes before and after a change, or two
+  owners' of the same card and driver, compare directly;
+- **S, the spill scan** (2026-12-01, docs/spills.md): `runz --spill-scan` once a switch set (the defaults, the
+  launcher's options for the PC's kind, best-setups' rows for it; `-Full` / `--full` the tuner's forms too), every
+  kernel form that spills on that card's driver, merged over the sets with the sets that made it, and what the scan
+  could not reach: the spill gate's count for that family;
 - E's pp512 / pp4096 / tg128 x 2;
 - **generation at depth** (2026-11-28; in the kit since 2026-11-30): pp and tg128 after 4,096, 32,768 and 131,072 tokens and at the model's limit on that card (F's `--ctx auto` context less 144), each up to the limit, once each, with one prompt pass (`ARC_BENCH_RUNS=1`) and the per-step times (`-Depth` / `--depth`, ~10-30 more minutes a model; off with `-Quick`);
 - G's launch counts;

@@ -190,6 +190,8 @@ Unit "PowerShell scripts parse in 5.1 and 7, text read as UTF-8" (Get-Command po
 Unit "The launchers' option catalog is consistent (tips, relations, applies, variants)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_launcher_options.ps1") "test_launcher_options: all passed"
 Unit "The launchers' switches: greyed with the right reason, every switch with a tip" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_launcher_switches.ps1") "test_launcher_switches: all passed"
 Unit "The list of ARC_* switches the programs read is current (src/arc_switches.h)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_switch_list.ps1") "is current"
+Unit "Every kernel has a route in docs/routes.md (the migration leaves none behind)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_route_table.ps1") " 0 problem\(s\)"
+Unit "Every switch has a kind and a fate in scripts/switches.tsv (the registry's first step)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_switch_registry.ps1") "is current"
 Unit "HTTP parser (malformed requests)" .\bin\test_http.exe @() "test_http: all passed"
 Unit "API compatibility" .\bin\test_api_compat.exe @() "all passed"
 Unit "web tools (HTML to text, result parsing, address filter)" .\bin\test_web_tools.exe @() "test_web_tools: all passed"
@@ -234,6 +236,13 @@ elseif (Test-Path .\bin\test_fa.exe) { Unit "float attention kernels (zero)" .\b
 # MoE routing kernels (softmax) vs a CPU computation (uses the GPU)
 if ($SkipGpu) { Skip "MoE routing kernels (zero)" "-SkipGpu" }
 elseif (Test-Path .\bin\test_route.exe) { Unit "MoE routing kernels (zero)" .\bin\test_route.exe @() "test_route: all passed" }
+# the spill budget (docs/spills.md): runz --spill-scan of each model in tests\spill_budget.txt found in the HF cache, on
+# this GPU; a new spilling form or one that spills more fails (-AllowNone: a card with no rows yet passes, its forms
+# printed to add them)
+if ($SkipGpu) { Skip "the spill budget (no new or larger register spill)" "-SkipGpu" }
+else {
+  Unit "the spill budget (no new or larger register spill)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_spill_budget.ps1", "-AllowNone") "spill_budget: \d+ model\(s\) checked, 0 new or over"
+}
 
 if ($SkipGpu) {
   Pop-Location

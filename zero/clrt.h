@@ -159,6 +159,24 @@ struct Dev {
 struct GpuWaitError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+// runz --spill-scan (docs/spills.md): every distinct kernel and build options this process creates, with the driver's
+// private and spill bytes (zeKernelGetProperties) and the phase that created it: 0 the load (its start checks and
+// self-checks included), 1 a forward pass. Off unless runz sets spill_scan_on; one null test a kernel made otherwise
+struct SpillScanRow {
+  std::string name, opts;
+  uint32_t priv = 0, spill = 0;
+  int phase = 0;
+};
+inline std::atomic<bool> spill_scan_on{false};
+inline std::atomic<int> spill_scan_phase{0};
+inline std::mutex spill_scan_mu;
+inline std::vector<SpillScanRow> spill_scan_rows;
+inline void spill_scan_note(const char* name, const std::string& opts, uint32_t priv, uint32_t spill) {
+  std::lock_guard<std::mutex> g(spill_scan_mu);
+  for (const SpillScanRow& r : spill_scan_rows)
+    if (r.name == name && r.opts == opts) return;  // (a split model's shards, or a second engine: the form once)
+  spill_scan_rows.push_back({name, opts, priv, spill, spill_scan_phase.load(std::memory_order_relaxed)});
+}
 inline ze_context_handle_t ctx = nullptr;
 inline ze_driver_handle_t driver = nullptr;
 inline Dev dev0;
@@ -1868,11 +1886,15 @@ struct ClRt {
     //  register spills"; the laptop builds nothing now, so the users' own compilers are the check); ARC_ZE_KPROPS=0
     //  turns that off too. One zeKernelGetProperties a kernel made, at its creation)
     static const int kprops = getenv("ARC_ZE_KPROPS") ? (atoi(getenv("ARC_ZE_KPROPS")) != 0 ? 1 : 0) : -1;
-    if (kprops != 0) {
+    const bool scan = zrt::spill_scan_on.load(std::memory_order_relaxed);
+    if (kprops != 0 || scan) {
       ze_kernel_properties_t kp{};
       kp.stype = (ze_structure_type_t)0x1e;
       if (zeKernelGetProperties(k->k, &kp) == ZE_RESULT_SUCCESS) {
-        if (kprops == 1 && (kp.privateMemSize || kp.spillMemSize))
+        if (scan) zrt::spill_scan_note(name, prog->opts, kp.privateMemSize, kp.spillMemSize);
+        if (kprops == 0) {
+          // (runz --spill-scan with ARC_ZE_KPROPS=0: recorded, not said)
+        } else if (kprops == 1 && (kp.privateMemSize || kp.spillMemSize))
           zlog::eprintf("kernel %s: private %u bytes, spill %u bytes per work-item/thread [%s]\n", name, kp.privateMemSize,
                         kp.spillMemSize, prog->opts.c_str());
         else if (kp.spillMemSize) {

@@ -884,6 +884,28 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       }
     clFinish(cl_.queue);
   }
+  // runz --spill-scan's depth pass (a pass from a position the cache never reached): every context buffer of the bound
+  // slot filled with zeros first, its whole size: the KV caches and their scales (every layer's, the MTP block's,
+  // DFlash2's rings, the DSpark drafter's), QSA's pooled keys, Inkling's slots, DeepSeek-V4.1's compressed and indexer
+  // caches, its pending rows and windows. Zero keys and values keep every softmax finite, so the layers after the
+  // attention, a router among them, see ordinary numbers, not what the allocation held (the Researcher: a NaN top-k
+  // could hand the expert gather an index out of range). Recurrent states as reset() leaves them
+  void zero_context() {
+    std::set<cl_mem> seen;
+    auto z = [&](cl_mem m) {
+      if (m && seen.insert(m).second) fill(m, m->size / 4 * 4);  // (fill's pattern is 4 bytes)
+    };
+    auto zl = [&](Layer& L) {
+      for (cl_mem m : {L.kq, L.vq, L.ksc, L.vsc, L.kc, L.vc, L.pk}) z(m);
+    };
+    for (Layer& L : layers_) zl(L);
+    if (mtp_block_) zl(mtp_);
+    for (auto& D : dfl_l_) { z(D.rk); z(D.rv); }
+    for (auto& S : inks_) { z(S.kc); z(S.vc); }
+    for (auto& S : dsl_) { z(S.cc); z(S.ic); z(S.pend); z(S.ring); }
+    for (auto& L : dsp_l_) { z(L.kc); z(L.vc); }
+    clFinish(cl_.queue);
+  }
 
   // Feeds tokens at the current position; returns the logits for the last token.
   // ---- a layer split's stage (opt.pp_begin / pp_end, zero/mgpu/engine_pp.h): a stage after the first takes each
@@ -1204,7 +1226,8 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   // mirrored on every GPU (zero/mgpu/tp_mirror.h), so each shard or stage builds its own kernels; split_key names the
   // split (its shape, every stage's GPU, the sums' kernels) so a one-GPU run's marker does not stand for it. Empty
   // on one GPU: the marker as before
-  bool warm_up_once(int tok, bool prompt = true, const std::string& split_key = std::string()) {
+  // (force: runz --spill-scan, every pass whatever the marker says, and no marker written)
+  bool warm_up_once(int tok, bool prompt = true, const std::string& split_key = std::string(), bool force = false) {
     const std::string& dir = cl_.cache_dir;
     char hex[17];
     snprintf(hex, sizeof hex, "%016llx",
@@ -1212,7 +1235,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
                                              "|" + std::to_string(opt.mtp) + "|" + opt.dflash + (opt.mtp_block ? "" : "|nomtp") +
                                              "|" + std::to_string(opt.mtp_drafts) +
                                              "|" + std::to_string(max_chunk) + "|" + cl_.device_id + "|w3"));
-    const std::string marker = dir.empty() ? std::string() : dir + PLAT_SEP "warm-" + hex;
+    const std::string marker = dir.empty() || force ? std::string() : dir + PLAT_SEP "warm-" + hex;
     // (every start (prompt = true): a prompt long enough for the large-chunk kernels (moe_rg from 320 rows), then a token: their first
     //  use in a process cost seconds even from the kernel cache; 35B with drafters, a first 1,749-token request 8.6 s
     //  (203 tok/s), the next ones 3.5 s)
@@ -1445,6 +1468,9 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
                          lb_bytes_, lb_ops_, lb_xmx_});
     if (plan_on()) plan_note(name, k, dims, gws, lws, loc);  // (after the launch: the group size clrt chose is set)
     if (gc_log_) gc_note(k);  // (tools/gemm_check.cpp: the kernels a check launched, zero/gemm_check.h)
+    // (the hang marker's bytes=: this launch's, 0 when unknown, so a later launch never shows an earlier one's;
+    //  one relaxed store, src/gpu_fail.h)
+    gpufail::last_bytes.store(lb_bytes_, std::memory_order_relaxed);
     lb_bytes_ = lb_ops_ = 0;  // (this launch's: the next one's are set by its own code, or unknown)
     lb_xmx_ = false;
   }

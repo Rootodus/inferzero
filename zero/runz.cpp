@@ -666,6 +666,13 @@ static int run_main(int argc, char** argv) {
             "   top two and their margin)\n"
             "  (the same-top-token share is also given without near-ties: positions whose reference top two are within\n"
             "   ARC_KL_TIE nats, default 0.08, left out of it; the KL counts every position)\n"
+            "  --spill-scan          every kernel form the load and short passes (1, 2, 4, 8, 9, 16, 512 rows and the\n"
+            "                        chunk, then a token; drafting with --mtp / --dflash / --dspark; 2 slots batched;\n"
+            "                        the chunk and a token from --spill-depth N, default 20000, 0 none) create on this\n"
+            "                        GPU, each with the driver's spill bytes and its build options, worst first, and\n"
+            "                        what it could not reach; no text made, exit 0 (docs/spills.md). The memory plan\n"
+            "                        leaves out the depth pass and the second slot where they do not fit (said);\n"
+            "                        --spill-no-batch leaves the second slot out\n"
             "  --slots-check        two conversations (the prompt's halves) alone, then held at once in slots 0 and 1\n"
             "                        with their steps interleaved and batched: every logit must be bit for bit the same\n"
             "  --bench-batch N       time of a batched decoding step over 1..N slots against one slot alone; with --gpus,\n"
@@ -727,6 +734,9 @@ static int run_main(int argc, char** argv) {
   std::vector<double> split_shares;   // (--tensor-split a,b,...: each GPU's share of the layers with --split layer)
   bool ring_snap_test = false;  // Gemma: a snapshot's ring copy restored after the rings moved on, logits bitwise
   bool snap_test = false;       // (--snap-test: a snapshot restored after other tokens, logits bitwise)
+  bool spill_scan = false;      // (--spill-scan: every kernel form a load and short passes create, with its spill bytes)
+  int spill_depth = 20000;      // (--spill-depth N: the scan's passes at position N too, the forms past 16K; 0: none)
+  bool spill_batch = true;      // (--spill-no-batch: the scan without its second slot and batched pass)
   std::string dump_logits;  // every generation step's logits (f32), to compare two builds / settings bitwise
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
@@ -784,6 +794,9 @@ static int run_main(int argc, char** argv) {
     else if (a == "--bench-batch") bench_batch = atoi(next());
     else if (a == "--ring-snap-test") ring_snap_test = true;
     else if (a == "--snap-test") snap_test = true;
+    else if (a == "--spill-scan") spill_scan = true;
+    else if (a == "--spill-depth") spill_depth = std::max(0, atoi(next()));
+    else if (a == "--spill-no-batch") spill_batch = false;  // (the kit's retry after a scan that did not load)
     else if (a == "--kl-decode") kl_decode = true;  // with --kl-ref of every position: feed the prompt token by token
     else if (a == "--perplexity") ppl_file = next();
     else if (a == "--ppl-dump") ppl_dump = next();
@@ -836,8 +849,46 @@ static int run_main(int argc, char** argv) {
   const int need = std::max((bench_pp > 0 ? bench_pp : (int)toks.size()) + n_gen + 16 + (bench_batch > 1 ? 1024 : 0),
                             ppl_file.empty() ? 0 : ppl_ctx + 16);
   if (!ppl_file.empty() && chunk == 0) chunk = std::min(ppl_ctx, 8192);  // (longer chunks: fed in pieces of 8192)
-  eo.ctx = std::max(ctx, need);
+  // (--spill-scan: room for its longest pass, one chunk of the largest the engine picks on its own and a token after
+  //  it, from position 0 and from --spill-depth; two slots, for the batched forms)
+  eo.ctx = std::max(ctx, spill_scan ? std::max(need, spill_depth + 8192 + 64) : need);
   eo.chunk = chunk;
+  std::vector<std::string> scan_dropped;  // (--spill-scan: what the memory plan left out, said as "not reached")
+  bool scan_slots = false;
+  if (spill_scan) {
+    if (gpus > 1) { zlog::eprintf("--spill-scan: one GPU for now (a split model's own kernels, tp.cl, not scanned yet)\n"); return 1; }
+    // (the memory plan first, a dry load as --ctx auto's: a 16 GB card with the 27B or Inkling may not hold the depth
+    //  pass's context and a second slot, and a scan that fails to load loses that card's whole scan (the Researcher's
+    //  review). So the depth pass, then the second slot, then both are left out until it fits, each said as "not
+    //  reached: ... (memory)". A model that does not fit even so is scanned as it is: its load says so)
+    const int base_ctx = std::max(ctx, std::max(need, 8192 + 64));
+    EngineOptions e2 = eo;
+    e2.dry = true;
+    Engine probe(model, e2);
+    const double lim = (double)probe.device_mem() - Engine::driver_slack();
+    auto need_at = [&](int c, int s) {
+      return (double)probe.gpu_bytes - (double)probe.ctx_bytes(probe.ctx) + (double)probe.ctx_bytes(c) +
+             (double)(s - 1) * (double)probe.slot_bytes(c);
+    };
+    const double GiB = 1073741824.0;
+    int c = eo.ctx, s = spill_batch ? 2 : 1;
+    if (!spill_batch) scan_dropped.push_back("batched slots (--spill-no-batch)");
+    if (need_at(c, s) > lim) {
+      if (need_at(c, 1) <= lim) s = 1;
+      else if (need_at(base_ctx, 2) <= lim) c = base_ctx;
+      else { c = base_ctx; s = 1; }
+      if (c != eo.ctx)
+        scan_dropped.push_back("position " + std::to_string(spill_depth) + " (memory: " +
+                               std::to_string(need_at(eo.ctx, 1) / GiB).substr(0, 5) + " GiB for its context, " +
+                               std::to_string(lim / GiB).substr(0, 5) + " GiB to hold it)");
+      if (s == 1 && spill_batch) scan_dropped.push_back("batched slots (memory: a second slot does not fit)");
+      if (c != eo.ctx) spill_depth = 0;
+      eo.ctx = c;
+    }
+    scan_slots = s == 2;
+    eo.slots = std::max(eo.slots, s);
+    zrt::spill_scan_on = true;  // (from the load on: its start checks' kernels are forms this GPU takes too)
+  }
   // (ARC_KL_PACK=OUT [ARC_KL_PACK_K=128] with --kl-ref FULL: the full reference written as the compact one, read_kl_ref,
   //  the vocabulary's size from the model's token_embd; nothing run on the GPU. 512: Flash Next's prose KL 0.00894 against the
   //  full reference's 0.00914 (128: 0.00860), 1 MB a prompt)
@@ -924,6 +975,107 @@ static int run_main(int argc, char** argv) {
     }
   }
 
+  // --spill-scan (docs/spills.md): the kernel forms this model takes on this GPU, each with the driver's spill bytes.
+  // The load's are recorded already (its start and self-checks included); then short passes of each row class the
+  // engine tells apart: 1 (generation), 2, 4, 8 (the 2-8-row GEMVs and expert forms), 9, 16 (the smallest GEMM and
+  // tile forms), 512 and the engine's chunk (the prompt tiles, decode + GEMM), and one token after the chunk (the
+  // decode attention over a context). Then, where the model has them: drafting (the engine's warm-up, forced: every
+  // draft count's drafter and verification passes), two slots in one batched pass, and the chunk and a token from
+  // position --spill-depth (default 20,000: the forms past 16K, attn_dsplit's among them; the values there are not
+  // the model's, a kernel's build does not depend on them). Real passes, so each form is the one the engine picks, the
+  // routing and the expert cache included; no text is made. What it could not reach is said by name ("not reached").
+  // A spill is reported, not an error: exit 0. The switches read once a process (ARC_*) are a run each:
+  // bench/contrib_kit's step S runs this once per set
+  if (spill_scan) {
+    zrt::spill_scan_phase = 1;
+    const int vmax = (int)std::min<size_t>(VK, 50000);
+    auto ids = [&](int T) {
+      std::vector<int> t(T);
+      for (int i = 0; i < T; ++i) t[i] = 1000 % vmax + (i * 7919) % std::max(1, vmax - 1000 % vmax);
+      return t;
+    };
+    std::vector<int> Ts = {1, 2, 4, 8, 9, 16, 512, eng.max_chunk};
+    std::sort(Ts.begin(), Ts.end());
+    Ts.erase(std::unique(Ts.begin(), Ts.end()), Ts.end());
+    std::vector<std::string> not_reached = scan_dropped;  // (what the memory plan left out, first)
+    const auto t0 = std::chrono::steady_clock::now();
+    int last = 0;
+    for (int T : Ts) {
+      if (T > eng.max_chunk || T + 2 > eng.ctx) {
+        not_reached.push_back("a pass of " + std::to_string(T) + " rows (chunk " + std::to_string(eng.max_chunk) +
+                              ", ctx " + std::to_string(eng.ctx) + ")");
+        continue;
+      }
+      const std::vector<int> t = ids(T);
+      eng.reset();
+      eng.forward(t.data(), T);
+      last = T;
+    }
+    const int tok = 1000 % vmax;
+    if (last > 1) eng.forward(&tok, 1);  // (one token after the longest pass: generation's attention over that context)
+    eng.reset();
+    if (eng.has_mtp) eng.warm_up_once(tok, false, std::string(), true);  // (drafting: every draft count, forced)
+    else not_reached.push_back("drafting (no drafter loaded: --mtp, --dflash or --dspark)");
+    if (scan_slots) try {  // (two slots in one batched pass: the server's batched forms)
+      eng.add_slots(2);
+      if (eng.batch_ok()) {
+        const std::vector<int> t = ids(16);
+        for (int s = 0; s < 2; ++s) {
+          eng.bind(s);
+          eng.reset();
+          eng.forward(t.data(), 16);
+        }
+        eng.forward_batch({0, 1}, {tok, tok});
+      } else {
+        not_reached.push_back("batched slots (no batched pass for this model or these options)");
+      }
+      eng.bind(0);
+    } catch (const std::exception& e) {
+      not_reached.push_back(std::string("batched slots (") + e.what() + ")");
+      eng.bind(0);
+    }
+    if (spill_depth > 0 && spill_depth + eng.max_chunk + 2 <= eng.ctx) {
+      try {  // (the chunk and a token from position spill_depth: the caches zeroed first, so every value is finite)
+        const std::vector<int> t = ids(eng.max_chunk);
+        eng.reset();
+        eng.zero_context();
+        eng.pos = spill_depth;
+        eng.forward(t.data(), eng.max_chunk);
+        const std::vector<float>& lg = eng.forward(&tok, 1);
+        size_t bad = 0;
+        for (size_t i = 0; i < std::min(lg.size(), VK); ++i) bad += !std::isfinite(lg[i]);
+        if (bad) printf("spill-scan: depth pass: non-finite values (%zu of the last token's %zu logits)\n", bad, std::min(lg.size(), VK));
+      } catch (const std::exception& e) {
+        not_reached.push_back("position " + std::to_string(spill_depth) + " (" + e.what() + ")");
+      }
+      eng.reset();
+    } else if (spill_depth > 0) {
+      not_reached.push_back("position " + std::to_string(spill_depth) + " (ctx " + std::to_string(eng.ctx) + ")");
+    }
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::vector<zrt::SpillScanRow> rows;
+    {
+      std::lock_guard<std::mutex> g(zrt::spill_scan_mu);
+      rows = zrt::spill_scan_rows;
+    }
+    std::stable_sort(rows.begin(), rows.end(), [](const zrt::SpillScanRow& a, const zrt::SpillScanRow& b) {
+      return a.spill != b.spill ? a.spill > b.spill : a.name < b.name;
+    });
+    int nspill = 0;
+    for (const zrt::SpillScanRow& r : rows) {
+      nspill += r.spill > 0;
+      printf("spill-scan: %s | spill %u | private %u | %s | %s\n", r.name.c_str(), r.spill, r.priv,
+             r.phase ? "forward" : "load", r.opts.c_str());
+    }
+    printf("spill-scan: %zu kernel forms (chunk %d; passes of", rows.size(), eng.max_chunk);
+    for (int T : Ts)
+      if (T <= eng.max_chunk && T + 2 <= eng.ctx) printf(" %d", T);
+    printf(" rows%s%s%s, %.1f s): %d of them spill\n", eng.has_mtp ? ", drafting" : "",
+           scan_slots && eng.batch_ok() ? ", 2 slots batched" : "", spill_depth > 0 && spill_depth + eng.max_chunk + 2 <= eng.ctx
+               ? (", from position " + std::to_string(spill_depth)).c_str() : "", s, nspill);
+    for (const std::string& n : not_reached) printf("spill-scan: not reached: %s\n", n.c_str());
+    return 0;
+  }
   // --ring-snap-test (Gemma): the prompt to a, a snapshot, 6,000 more tokens (the sliding-window rings move on, so
   // rewind() to a fails), the snapshot restored, 600 tokens from a: their logits against the same tokens fed after a
   // fresh start (the same pieces), bit for bit
