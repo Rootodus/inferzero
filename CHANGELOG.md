@@ -1,5 +1,43 @@
 # Changelog
 
+## 2026-12-01 (unreleased): the server's memory line and --ctx auto's saved sizes
+
+- **The server's memory line shows what the loaded model really takes** (`memory (--ctx auto): ...`). It took its
+  parts from the context-size plan, made at the default prompt chunk, and the resident W8 copy from the real load: on a
+  Pro B60 whose server took chunk 1,024 the line said "left -0.53" where 0.65 GiB were free. It now takes the loaded
+  model's own parts.
+- **--ctx auto never reuses a size worked out under another memory plan.** A saved row carried the plan it was made
+  with, and the laptop's 27B got "kept free 1.17" and "left -0.59" back from a plan of before. The saved key now holds
+  the memory kept free, and a row whose device size or kept-free figure differs from now is worked out again (all rows
+  once, after this update).
+- **Discrete cards: the resident W8 copy is sized from what is really allocated on the GPU**, the model's buffers made
+  outside its own count included, and the log says so when the two differ.
+
+## 2026-12-01 (unreleased): the contributor kit on Linux
+
+- **`bench/gpu_guard.sh` no longer fails every run where `systemd-inhibit` is refused** (over SSH, polkit asks for
+  interactive authentication; in an LXC container, "Failed to connect to bus"). It tries it once and, when refused,
+  runs without it with one warning line.
+- **The contributor kit runs from any folder** (`bench/contrib_kit.sh` and `.ps1`). Started outside the package
+  folder, every run failed with "cannot open zero/kernels/gemm.cl", because the programs read their kernels under the
+  folder they start in. The kit now runs them from the package folder; relative model paths and `--out` / `-Out` still
+  mean the folder you started in, and the Windows kit returns you there.
+- **The kit's spill scan reads the kind of the GPU its runs use**, from the PCI id runz prints, not from every card in
+  the PC. On Linux a B390 that `lspci` showed only as "Device [8086:b080]" was taken for an older iGPU (15 switch sets
+  instead of Panther Lake's 18), and a B60 picked with `--device` on a B60 + A770 PC got the A770's options too. The
+  launchers read the PCI id first as well (`zero-launcher.sh`, `scripts/pc-kinds.ps1`, one table), so an unnamed card
+  gets its options there too.
+- **The kit's memory step always says how the server's run ended**: listening, ended before listening (with its exit
+  code, a SIGKILL named as one, and its last lines), or not listening in time. A server killed while loading printed
+  none of the lines the step keeps, so the step was empty. The kit's file now ends with "# end: the kit finished", or
+  with a line saying it ended early (Ctrl+C, a closed terminal or SSH session, an error), so a file cut short is told
+  from a finished one.
+- **`gemm_check` runs its cases on discrete cards** (the kit's proof step). On a B60 and an A770 it skipped 936 of 1,006
+  cases: the engine fills what the model's 4K context leaves on a discrete card with a resident W8 copy of the model's
+  matrices (`ARC_W8_PARTIAL_GB=auto`), so no room was left for the cases' own buffers. gemm_check never reads the
+  model's matrices, so it now loads the model without that copy (unless `ARC_W8_PARTIAL_GB` is set). iGPUs take no such
+  copy, so their runs are as before. The kit also counts the skipped cases by reason.
+
 ## 2026-12-01 (unreleased): the spill scan, in runz and the contributor kit
 
 - **`runz MODEL --spill-scan`** lists every kernel form the engine builds for that model on your GPU, with the bytes

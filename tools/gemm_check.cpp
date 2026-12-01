@@ -144,6 +144,11 @@ static int run(int argc, char** argv) {
                     "       gemm_check --weights M.gguf [--weights N.gguf ...] [--out stats.tsv]   (no GPU: the rows' means)\n");
     return 1;
   }
+  // (no resident W8 copy of the model's own matrices, unless asked for: on a discrete card ARC_W8_PARTIAL_GB=auto fills
+  //  what the 4K context leaves, down to 0.5 GiB, and each case needs its buffers and 1.5 GiB more, so 936 of 1,006 cases
+  //  were "no room on the GPU" on a B60 and an A770 (#117, 2026-12-01). The checks never read the model's matrices; the
+  //  iGPUs take no such copy, so their runs are as before)
+  if (!getenv("ARC_W8_PARTIAL_GB")) plat::set_env("ARC_W8_PARTIAL_GB", "0");
   EngineOptions eo;
   eo.ctx = 4096;  // (the checks need no context: the smallest a model takes leaves the most room for their weights)
   Engine eng(model, eo);

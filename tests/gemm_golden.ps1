@@ -277,7 +277,14 @@ $skipped = New-Object System.Collections.Generic.HashSet[string]  # (depth runs 
 $bad = 0
 $notTaken = 0
 $baseLog = ""
-function Get-Sha([string]$f) { if (Test-Path $f) { return (Get-FileHash -Algorithm SHA256 $f).Hash.Substring(0, 16) } return "" }
+# (SHA-256 by .NET, not Get-FileHash: a Windows PowerShell started from PowerShell 7 can inherit a module path under
+#  which that cmdlet is missing; GitHub issue #3, hf-get.ps1. The same 16 upper-case hex digits as before)
+function Get-Sha([string]$f) {
+  if (-not (Test-Path -LiteralPath $f)) { return "" }
+  $sha = [Security.Cryptography.SHA256]::Create()
+  $fs = [IO.File]::Open((Resolve-Path -LiteralPath $f).Path, "Open", "Read", "Read")  # (.NET: a full path)
+  try { return ((($sha.ComputeHash($fs) | ForEach-Object { $_.ToString("X2") }) -join "")).Substring(0, 16) } finally { $fs.Dispose(); $sha.Dispose() }
+}
 
 # ---- the depth kind's prompts and limit, per model (cached)
 $depthIds = @{}

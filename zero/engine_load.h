@@ -198,6 +198,7 @@
   // 13.3 GiB of its 32 GB busy at a 4K context, and 16 GB of resident W8 took its 4K prompt 2,217 -> 2,358 tok/s
   // (joshdev-de, issue #27). A dry load (--ctx auto's sizing) takes none, so the context is what it was.
   double w8_part_left_ = -1, w8_part_bytes_ = 0;
+  double dev_bytes0_ = 0;  // (this GPU's device allocations when the engine began: other engines', w8_part_auto)
   int w8_part_n_ = 0;
   // (on by default on discrete cards since 2026-11-15: a Pro B70's 27B 4K prompt 2,490 -> 2,694 tok/s at runz's
   //  4K context, 15.7 GiB resident, and 2,477 -> 2,578 at the server's 262K, 7.4 GiB; h8_decode 159 -> 64 / 116 ms;
@@ -245,7 +246,16 @@
     // (the server keeps 3 state snapshots (kSnaps, tools/server.cpp), snapshot_bytes() counts 2: the third, allocated
     //  at the first chat, is counted here too, not in snapshot_bytes(), which the --ctx auto plans and the expert cache
     //  use as before. Audit 2026-11-16: ~150 MiB of the 27B's 0.5 GiB margin)
-    double room = (double)device_mem() - driver_slack() - (double)gpu_bytes - 0.5 * GiB -
+    // (what this engine really holds on the GPU: the larger of its own count and the device allocations made on this
+    //  GPU since it began (zrt device_bytes: buffers made outside buf() too; not those of an engine loaded before it, a
+    //  Whisper engine, which stream_reserve keeps room for already). A B60's 27B at a 262K context lost the card at
+    //  depth with the room computed from gpu_bytes alone, #117; where the two agree nothing changes)
+    // (plan_dev_, the GPU the constructor read dev_bytes0_ from: the same device whatever thread runs this; review)
+    const double mine = (double)plan_dev_->device_bytes.load() - dev_bytes0_, used = std::max((double)gpu_bytes, mine);
+    if (mine > (double)gpu_bytes + 64.0 * 1048576)  // (said once a load: what the engine's own count misses)
+      zlog::eprintf("inferzero: resident W8: %.2f GiB allocated on the GPU, %.2f GiB in the engine's count: the room "
+                    "is taken from the first\n", mine / GiB, (double)gpu_bytes / GiB);
+    double room = (double)device_mem() - driver_slack() - used - 0.5 * GiB -
                   (double)snapshot_bytes() * 1.5 * std::max(opt.slots, 1) - (double)opt.stream_reserve;
     if (big_igpu) room = std::min(room, 16.0 * GiB);  // (what was measured; the rest stays the system's RAM)
     const double room0 = room;

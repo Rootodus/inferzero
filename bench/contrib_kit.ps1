@@ -171,8 +171,8 @@ if ($SelfTest) {
 }
 
 if ($Model.Count -eq 0) { throw "give -Model <a.gguf>[,<b.gguf>]: the models you run (the 27B, the 35B-A3B, Inkling 2 ...)" }
-foreach ($m in $Model) { if (-not (Test-Path $m)) { throw "model not found: $m" } }
-if (-not (Test-Path $runz)) { throw "bin\runz.exe not found: run setup, or build it (.\build.ps1 zero\runz.cpp zero\serverz.cpp)" }
+foreach ($m in $Model) { if (-not (Test-Path -LiteralPath $m)) { throw "model not found: $m" } }  # (-LiteralPath: [ ] in a name is no wildcard)
+if (-not (Test-Path -LiteralPath $runz)) { throw "bin\runz.exe not found: run setup, or build it (.\build.ps1 zero\runz.cpp zero\serverz.cpp)" }
 # (no other GPU job, a server of the user's included: gpu_guard would refuse every step, and the memory step must not
 #  stop anything it did not start)
 $busy = @(Get-Process runz, serverz, attn_bench, xw_peak, gpu_bench, ref_forward, gemm_check -ErrorAction SilentlyContinue)
@@ -182,13 +182,17 @@ if ($busy.Count) {
   exit 2
 }
 if (-not $Out) { $Out = Join-Path (Get-Location) ("inferzero-kit-" + (Get-Date -Format "yyyyMMdd-HHmm") + ".txt") }
+# (the file and the models as full paths from where the kit was started: the runs start in the package folder, below,
+#  and .NET's file calls do not follow PowerShell's location)
+$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
+$Model = @($Model | ForEach-Object { (Resolve-Path -LiteralPath $_).Path })
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("inferzero-kit-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $sb = New-Object System.Text.StringBuilder
 $temps = @($env:TEMP, $env:TMP, [IO.Path]::GetTempPath()) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') } | Sort-Object -Unique
 $tempAll = @($temps) + @($temps | ForEach-Object { Get-ShortPath $_ } | Where-Object { $_ })
 $profAll = @($env:USERPROFILE, (Get-ShortPath $env:USERPROFILE)) | Where-Object { $_ }
-$modelDirs = @($Model | ForEach-Object { Split-Path (Resolve-Path $_).Path -Parent }) + @($Model | ForEach-Object { Get-ShortPath (Split-Path (Resolve-Path $_).Path -Parent) } | Where-Object { $_ })
+$modelDirs = @($Model | ForEach-Object { Split-Path (Resolve-Path -LiteralPath $_).Path -Parent }) + @($Model | ForEach-Object { Get-ShortPath (Split-Path (Resolve-Path -LiteralPath $_).Path -Parent) } | Where-Object { $_ })
 $hide = New-HideList $modelDirs $root $tempAll $profAll
 $hostsAll = @($env:COMPUTERNAME)
 try { $hostsAll += [System.Net.Dns]::GetHostName() } catch {}
@@ -233,26 +237,37 @@ function Invoke-Proof([string]$m) {
     $o = & powershell -NoProfile -ExecutionPolicy Bypass -File $guard -TimeoutS 1800 -- $runz $m @($k.a) --dump-logits $dump 2>&1 | Out-String
     $code = $LASTEXITCODE
     $gen = $(if ($o -match "generation: (\d+) tokens") { $Matches[1] } else { "?" })
-    if ($code -eq 0 -and (Test-Path $dump)) {
-      Add-Line ("logits $($k.id): " + (Get-FileHash -Algorithm SHA256 $dump).Hash.Substring(0, 16) + ", $gen tokens generated")
+    if ($code -eq 0 -and (Test-Path -LiteralPath $dump)) {
+      # (SHA-256 by .NET, not Get-FileHash: a Windows PowerShell started from PowerShell 7 can inherit a module path
+      #  under which that cmdlet is missing, and the kit ended at step P, 2026-12-01; GitHub issue #3, hf-get.ps1)
+      $sha = [Security.Cryptography.SHA256]::Create()
+      $fs = [IO.File]::Open($dump, "Open", "Read", "Read")
+      try { $hx = (($sha.ComputeHash($fs) | ForEach-Object { $_.ToString("X2") }) -join "") } finally { $fs.Dispose(); $sha.Dispose() }
+      Add-Line ("logits $($k.id): " + $hx.Substring(0, 16) + ", $gen tokens generated")
     } else {
       Add-Line "logits $($k.id): not made (exit code $code)"
       foreach ($l in (($o -split "`r?`n") | Where-Object { -not (Test-Dropped $_) } | Select-Object -Last 8)) { Add-Line $l.TrimEnd() }
     }
   }
   $gc = Join-Path $root "bin\gemm_check.exe"
-  if (-not (Test-Path $gc)) { Add-Line "gemm_check: not in bin\ (a package before 2026-12-01: build it, .\build.ps1 tools\gemm_check.cpp)" }
+  if (-not (Test-Path -LiteralPath $gc)) { Add-Line "gemm_check: not in bin\ (a package before 2026-12-01: build it, .\build.ps1 tools\gemm_check.cpp)" }
   else {
     $tsv = Join-Path $tmp "gemm_check.tsv"
     $o = & powershell -NoProfile -ExecutionPolicy Bypass -File $guard -TimeoutS 1800 -- $gc --model $m --quick --out $tsv 2>&1 | Out-String
     $code = $LASTEXITCODE
     foreach ($l in ($o -split "`r?`n")) { if ($l -match "^(gemm_check:|error:)") { Add-Line $l.TrimEnd() } }
-    if (Test-Path $tsv) {
+    if (Test-Path -LiteralPath $tsv) {
       # (the cases FAIL or ERROR, and a pair of forms that "differs" (recorded, not failed), with the header that names
       #  their columns; at most 40. "ran", "not taken" and "skipped" are notes, not faults)
       $lines = @(Get-Content -Encoding UTF8 $tsv | Where-Object { $_ -notmatch '^#' })
       $bad = @($lines | Select-Object -Skip 1 | Where-Object { $c = $_ -split "`t"; $c.Count -gt 7 -and $c[7] -match '^(FAIL|ERROR|differs)$' })
       if ($bad.Count) { Add-Line $lines[0]; foreach ($l in ($bad | Select-Object -First 40)) { Add-Line $l } }
+      # (why cases were skipped, counted by reason, a case's own MiB as N: #117's discrete cards skipped 936 of 1,006 and
+      #  the file could not say why)
+      $why = @($lines | Select-Object -Skip 1 | ForEach-Object { $c = $_ -split "`t"; if ($c.Count -gt 19 -and $c[7] -eq 'skipped') { $c[19] -replace '[0-9]+ MiB', 'N MiB' } })
+      foreach ($g in ($why | Group-Object -CaseSensitive | Sort-Object @{ Expression = { $_.Count }; Descending = $true }, @{ Expression = { $_.Name }; Descending = $false } | Select-Object -First 8)) {
+        Add-Line "skipped $($g.Count): $($g.Name)"
+      }
     }
     if ($code -ne 0) { Add-Line "(gemm_check exit code $code)"; foreach ($l in (($o -split "`r?`n") | Where-Object { -not (Test-Dropped $_) } | Select-Object -Last 8)) { Add-Line $l.TrimEnd() } }
   }
@@ -265,14 +280,25 @@ function Invoke-Proof([string]$m) {
 # best-setups.tsv's rows for this PC's kind; with -Full the tuner's forms too (bench\gpu_sweep.ps1's lists, one value
 # a run: for fitting kernels, not a merge gate). The forms that spill, merged over the sets, with the sets that made
 # them; the forms in all and "not reached" once (the defaults' run)
-function Get-SpillSets {
+function Get-SpillSets([string]$aOut) {
   $sets = [ordered]@{ "defaults" = @{} }
-  $pc = @()
-  try { . (Join-Path $root "scripts\pc-kinds.ps1"); $pc = @(Get-PcKinds) } catch {}
+  $pc = @(); $src = ""
+  # (the kind of the GPU the runs use: from the PCI id runz printed in step A, "PCI id 0xb080", by pc-kinds.ps1's own
+  #  table, so the kit and the launcher agree; ZE_AFFINITY_MASK's card, not every card in the PC. The display adapters'
+  #  names only when the id is missing; #117)
+  try {
+    . (Join-Path $root "scripts\pc-kinds.ps1")
+    $id = [regex]::Match("$aOut", 'PCI id 0x([0-9a-fA-F]{4})')
+    # (the platform runz chose, the quoted one: the line's "platforms: ..." lists every platform, an iGPU's too when the
+    #  run is on a discrete card)
+    if ($id.Success) { $pc = @(Get-KindsForId $id.Groups[1].Value ("$aOut" -match 'platform "Intel\(R\) OpenCL Graphics \(integrated\)"')) }
+    if ($pc.Count) { $src = "the GPU the runs use, PCI id 0x$($id.Groups[1].Value)" }
+    else { $pc = @(Get-PcKinds); $src = "the display adapters, every Intel GPU in this PC$(if ($id.Success) { " (PCI id 0x$($id.Groups[1].Value) not in the table)" })" }
+  } catch {}
   $pcWords = @("b-series", "alchemist", "igpu-140t", "igpu-xe2", "igpu-xe-lpg", "igpu-xe-lp", "multi-gpu")
   $opts = @()
   $ot = Join-Path $root "scripts\options.tsv"
-  if (Test-Path $ot) { $opts = @(Import-Csv $ot -Delimiter "`t" -Encoding UTF8) }
+  if (Test-Path -LiteralPath $ot) { $opts = @(Import-Csv $ot -Delimiter "`t" -Encoding UTF8) }
   $idName = @{}
   foreach ($o in $opts) {
     if ($o.kind -ne "env" -or "$($o.on)".StartsWith("<") -or $o.name -notmatch '^ARC_') { continue }
@@ -284,7 +310,7 @@ function Get-SpillSets {
     foreach ($v in $vals) { if ("$v" -ne "") { $sets["$($o.name)=$v"] = @{ $o.name = "$v" } } }
   }
   $bt = Join-Path $root "scripts\best-setups.tsv"
-  if (Test-Path $bt) {
+  if (Test-Path -LiteralPath $bt) {
     foreach ($b in @(Import-Csv $bt -Delimiter "`t" -Encoding UTF8)) {
       $bw = @("$($b.pc)" -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne "-" })
       if (@($bw | Where-Object { $pc -notcontains $_ }).Count) { continue }
@@ -299,7 +325,7 @@ function Get-SpillSets {
   }
   if ($Full) {
     $gs = Join-Path $root "bench\gpu_sweep.ps1"
-    if (Test-Path $gs) {
+    if (Test-Path -LiteralPath $gs) {
       $txt = [IO.File]::ReadAllText($gs)
       foreach ($m in [regex]::Matches($txt, '"(ARC_[A-Z0-9_]+)\|([0-9 ]+)\|')) {
         foreach ($v in ($m.Groups[2].Value -split ' ' | Where-Object { $_ })) { $sets["$($m.Groups[1].Value)=$v"] = @{ $m.Groups[1].Value = $v } }
@@ -311,13 +337,13 @@ function Get-SpillSets {
       }
     }
   }
-  return @{ sets = $sets; pc = $pc }
+  return @{ sets = $sets; pc = $pc; src = $src }
 }
-function Invoke-SpillScan([string]$m) {
+function Invoke-SpillScan([string]$m, [string]$aOut) {
   Add-Line ""
-  $g = Get-SpillSets
+  $g = Get-SpillSets $aOut
   $sets = $g.sets
-  Add-Line "## S. spill scan (runz --spill-scan once a switch set; this PC: $(if ($g.pc.Count) { $g.pc -join ' ' } else { 'kind not known' }); $($sets.Count) sets$(if ($Full) { ', -Full' }))"
+  Add-Line "## S. spill scan (runz --spill-scan once a switch set; this PC: $(if ($g.pc.Count) { $g.pc -join ' ' } else { 'kind not known' })$(if ($g.src) { " (from $($g.src))" }); $($sets.Count) sets$(if ($Full) { ', -Full' }))"
   $forms = @{}  # (kernel|options -> spill, private, the sets)
   $eap = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
@@ -387,6 +413,7 @@ function Invoke-Step([string]$title, [string]$m, [string[]]$a, [hashtable]$envs,
   Add-Line ("runz <model> " + ($a -join " ") + $(if ($envs.Count) { "  (" + (($envs.Keys | ForEach-Object { "$_=$($envs[$_])" }) -join " ") + ")" } else { "" }))
   foreach ($l in ($o -split "`r?`n")) { if ($l -match $keep) { Add-Line $l.TrimEnd() } }
   if ($code -ne 0) { Add-Line "(exit code $code)"; foreach ($l in (($o -split "`r?`n") | Where-Object { -not (Test-Dropped $_) } | Select-Object -Last 12)) { Add-Line $l.TrimEnd() } }
+  $script:StepOut = $o  # (the run's whole output: step S reads the GPU's PCI id from step A's)
 }
 # the processes started by one process, its children's children too
 function Get-Descendants([int]$ppid) {
@@ -402,10 +429,14 @@ function Get-Descendants([int]$ppid) {
 }
 
 Write-Host "The kit starts a server of its own for its memory step and stops only that one."
+# (runz, serverz and gemm_check read their kernels from zero\kernels under the folder they start in: started from
+#  elsewhere, every run failed with "cannot open zero/kernels/gemm.cl"; the caller's folder comes back at the end)
+Push-Location $root
+$kitDone = $false
 try {
   $rel = "(not a package)"
   $pb = Join-Path $root "bin\PREBUILT.txt"
-  if (Test-Path $pb) { $rel = (Get-Content -Encoding UTF8 $pb | Select-Object -First 1) }
+  if (Test-Path -LiteralPath $pb) { $rel = (Get-Content -Encoding UTF8 $pb | Select-Object -First 1) }
   $commit = ""
   try { $commit = (& git -C $root rev-parse --short HEAD 2>$null) } catch {}
   Add-Line "# inferzero contributor kit, $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
@@ -423,13 +454,15 @@ try {
   $runs = $(if ($Quick) { 1 } else { 2 })
   foreach ($m in $Model) {
     Add-Line ""
-    Add-Line "# model: $([IO.Path]::GetFileName($m)) ($([math]::Round((Get-Item $m).Length / 1GB, 2)) GB)"
+    Add-Line "# model: $([IO.Path]::GetFileName($m)) ($([math]::Round((Get-Item -LiteralPath $m).Length / 1GB, 2)) GB)"
     # A: the plan log and the start lines (gemm-plan anywhere in a line: a glued fragment must not hide one)
+    $script:StepOut = ""
     Invoke-Step "A. kernels (ARC_GEMM_PLAN=1)" $m @("--bench-pp", "512", "--n", "16") @{ ARC_GEMM_PLAN = "1" } "(gemm-plan|^inferzero:|^loaded:)"
+    $aOut = $script:StepOut
     # P: the proof (the logits' hashes, gemm_check --quick)
     Invoke-Proof $m
     # S: the spill scan (every kernel form on this GPU, the driver's spill count; one run a switch set)
-    Invoke-SpillScan $m
+    Invoke-SpillScan $m $aOut
     # E: speed
     for ($i = 1; $i -le $runs; $i++) {
       Invoke-Step "E. speed, prompt 512 + generation 128 (run $i)" $m @("--bench-pp", "512", "--n", "128") @{} "^(pp\d|tg\d|prompt:|generation:)"
@@ -450,18 +483,21 @@ try {
                                                   $serverz, "-m", $m, "--port", "18999", "--ctx", "auto") -PassThru -WindowStyle Hidden `
                                 -RedirectStandardOutput "$log.out" -RedirectStandardError $log
     $t0 = Get-Date
+    $fState = "wait"
     while (((Get-Date) - $t0).TotalSeconds -lt 840) {
       Start-Sleep -Milliseconds 500
-      if ((Test-Path $log) -and (Select-String -Path $log, "$log.out" -Pattern "listening on" -Quiet -ErrorAction SilentlyContinue)) { break }
-      if ($p.HasExited) { break }
+      if ((Test-Path -LiteralPath $log) -and (Select-String -Path $log, "$log.out" -Pattern "listening on" -Quiet -ErrorAction SilentlyContinue)) { $fState = "listening"; break }
+      if ($p.HasExited) { $fState = "ended"; break }
     }
+    $fWait = [int]((Get-Date) - $t0).TotalSeconds
     foreach ($c in (Get-Descendants $p.Id)) { if ($c.Name -eq "serverz.exe") { Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue } }
     $p.WaitForExit(30000) | Out-Null
+    $fRc = $(if ($p.HasExited) { $p.ExitCode } else { "?" })
     # (each line once: gpu_guard copies the server's lines to both of its outputs)
     $seenF = New-Object 'System.Collections.Generic.HashSet[string]'
     $autoCtx = 0
     foreach ($f in @($log, "$log.out")) {
-      if (Test-Path $f) {
+      if (Test-Path -LiteralPath $f) {
         foreach ($l in (Get-Content -Encoding UTF8 $f)) {
           if ($l -notmatch "memory \(--ctx auto\)|--ctx auto|loaded|context|error|failed") { continue }
           $l2 = ($l -replace '^\S+ \S+ [IWE] ', '').TrimEnd()
@@ -474,6 +510,16 @@ try {
         }
       }
     }
+    # (how the server's run ended, always a line: #117's Inkling F printed nothing, and a server that is killed or
+    #  crashes prints none of the lines above)
+    $fLast = @(foreach ($f in @($log, "$log.out")) { if (Test-Path -LiteralPath $f) { Get-Content -Encoding UTF8 -LiteralPath $f } }) |
+      Where-Object { $_.Trim() -and -not (Test-Dropped $_) } | Select-Object -Last 12
+    if ($fState -eq "listening") { Add-Line "(the server was listening after $fWait s; the kit stopped it)" }
+    else {
+      if ($fState -eq "ended") { Add-Line "(the server ended before listening, after $fWait s: exit code $fRc$(if ("$fRc" -eq '124') { ', gpu_guard timeout' }); its last lines:)" }
+      else { Add-Line "(no ""listening on"" from the server after $fWait s: the kit stopped it; its last lines:)" }
+      foreach ($l in $fLast) { Add-Line "  $($l.TrimEnd())" }
+    }
     # E at depth: one prompt pass (ARC_BENCH_RUNS=1) of each length up to the limit F found, then 128 generated tokens
     if ($Depth -and -not $Quick) {
       $lim = $(if ($autoCtx -gt 0) { $autoCtx - 128 - 16 } else { 0 })
@@ -484,7 +530,14 @@ try {
       }
     }
   }
+  Add-Line ""
+  Add-Line "# end: the kit finished, $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+  $kitDone = $true
 } finally {
+  Pop-Location  # (first: a write below that throws must not leave the caller in the package folder)
+  # (a file the kit began but did not finish (Ctrl+C, an error) says so in its last line, so it is told from a finished
+  #  one; #117)
+  if (-not $kitDone -and $sb.Length) { Add-Line ""; Add-Line "# the kit ended here, not finished (stopped or an error)" }
   foreach ($n in $saved.Keys) { Set-Item "Env:$n" $saved[$n] }
   if ($hadMask) { $env:ZE_AFFINITY_MASK = $oldMask } elseif ($Device) { Remove-Item Env:ZE_AFFINITY_MASK -ErrorAction SilentlyContinue }
   [IO.File]::WriteAllText($Out, $sb.ToString().Replace("`r`n", "`n"), (New-Object Text.UTF8Encoding $false))

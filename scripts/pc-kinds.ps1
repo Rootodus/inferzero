@@ -13,12 +13,37 @@
 #   multi-gpu     two or more discrete Arc cards
 # (the iGPU names first: Panther Lake's B370 / B390 have a B and three digits too, and are no discrete card; the
 #  Researcher's review, 2026-11-21)
+# One GPU's words from its PCI device ID (hex, with or without 0x: runz prints "PCI id 0xb080"), the ranges the
+# engine reads (zero/clrt.h: panther_lake, xe_lpg, bmg_g21); @() for an ID outside them, or igpu-xe-lp when the caller
+# knows the GPU is integrated. zero-launcher.sh's sw_kind_for_id is the same table (change both together).
+# (by ID first, 2026-12-01, #117: a B390 whose PCI name list is older than the card shows only "Device [8086:b080]",
+#  and was read as Xe-LP)
+function Get-KindsForId([string]$id, [bool]$integrated = $false) {
+  $v = 0
+  if (-not [int]::TryParse(($id -replace '^0[xX]', ''), [Globalization.NumberStyles]::HexNumber, $null, [ref]$v)) { return @() }
+  if ($v -ge 0xB080 -and $v -le 0xB0BF) { return @("igpu-xe2", "igpu-ptl") }  # Panther Lake: B370 / B390
+  if ($v -ge 0x6400 -and $v -le 0x64FF) { return @("igpu-xe2") }              # Lunar Lake: 130V / 140V
+  if ($v -eq 0x7D51 -or $v -eq 0x7DD1) { return @("igpu-140t") }              # Arrow Lake-H: the 140T
+  if ($v -ge 0x7D00 -and $v -le 0x7DFF) { return @("igpu-xe-lpg") }           # Meteor Lake, Arrow Lake-S
+  if ($v -ge 0x5690 -and $v -le 0x56FF) {                                     # Alchemist (DG2)
+    if ($v -eq 0x56A0) { return @("alchemist", "alchemist-a770") }
+    return @("alchemist")
+  }
+  if ($v -ge 0xE200 -and $v -le 0xE2FF) { return @("b-series") }             # Battlemage: B580 ... Pro B70
+  if ($integrated) { return @("igpu-xe-lp") }
+  return @()
+}
 function Get-PcKinds {
   $k = @(); $discrete = 0
   $vcs = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "Intel" })
   foreach ($vc in $vcs) {
     $g = "$($vc.Name)"
-    if ($g -match 'B3[0-9]0|140V|130V|Xe2') {
+    $byId = @(Get-KindsForId $(if ("$($vc.PNPDeviceID)" -match 'DEV_([0-9A-Fa-f]{4})') { $Matches[1] } else { "" }))
+    if ($byId.Count) {
+      $k += $byId
+      if ($byId -contains "alchemist" -or $byId -contains "b-series") { $discrete++ }
+    }
+    elseif ($g -match 'B3[0-9]0|140V|130V|Xe2') {
       $k += "igpu-xe2"
       if ($g -match 'B3[0-9]0') { $k += "igpu-ptl" }  # (Panther Lake's B370 / B390 alone: best-setups.tsv's rows for it, 2026-11-22)
     }

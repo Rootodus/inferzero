@@ -47,10 +47,22 @@ while [ $# -gt 0 ]; do
   esac
 done
 TMP=$(mktemp -d)
-GPID=""
-# (on any exit: the server this kit started, if it still runs, and the temporary folder)
-cleanup() { [ -n "$GPID" ] && stop_server "$GPID"; rm -rf "$TMP"; }
+GPID="" DONE=0 STOPPED_BY=""
+# (on any exit: the server this kit started, if it still runs, and the temporary folder; a file the kit began but did
+#  not finish gets a last line saying so, written to the file alone (over SSH a hang-up leaves no console), so a file
+#  cut short is told from a finished one. #117: an Inkling file ended at "## F." and nothing said why)
+cleanup() {
+  local rc=$?
+  [ -n "$GPID" ] && stop_server "$GPID"
+  rm -rf "$TMP"
+  if [ "$DONE" = 0 ] && [ -n "$OUT" ] && [ -s "$OUT" ]; then
+    printf '\n# the kit ended here, not finished (%s)\n' "${STOPPED_BY:-exit code $rc}" >> "$OUT"
+  fi
+}
 trap cleanup EXIT
+trap 'STOPPED_BY="stopped: SIGINT, Ctrl+C"; exit 130' INT
+trap 'STOPPED_BY="stopped: SIGTERM"; exit 143' TERM
+trap 'STOPPED_BY="stopped: SIGHUP, the terminal or SSH session closed"; exit 129' HUP
 
 # ---- the hiding: one sed script, built from the folders and names (byte-wise, LC_ALL=C, so a letter outside ASCII is
 # matched as 1-4 bytes of anything but a separator: a narrow-string program's "é" may come out as "?" or U+FFFD)
@@ -147,12 +159,15 @@ fi
 [ -n "$MODELS" ] || { echo "give --model <a.gguf>[,<b.gguf>]: the models you run (the 27B, the 35B-A3B, Inkling 2 ...)" >&2; exit 1; }
 IFS=',' read -r -a MODEL_LIST <<< "$MODELS"
 for m in "${MODEL_LIST[@]}"; do [ -f "$m" ] || { echo "model not found: $m" >&2; exit 1; }; done
+# (each model's path made absolute: the runs start in the package folder, below)
+for i in "${!MODEL_LIST[@]}"; do m="${MODEL_LIST[$i]}"; MODEL_LIST[$i]="$(cd "$(dirname "$m")" && pwd)/$(basename "$m")"; done
 [ -x "$RUNZ" ] || { echo "bin/runz not found: build it (./build.sh runz serverz)" >&2; exit 1; }
 # (no other GPU job, a server of the user's included: gpu_guard would refuse every step, and the memory step must not
 #  stop anything it did not start)
 BUSY=$(pgrep -l -x 'runz|serverz|attn_bench|xw_peak|gpu_bench|ref_forward|gemm_check' 2>/dev/null | tr '\n' ' ')
 if [ -n "$BUSY" ]; then echo "Another GPU job runs: $BUSY. Close it (a server of yours too) and start the kit again." >&2; exit 2; fi
 [ -n "$OUT" ] || OUT="$PWD/inferzero-kit-$(date '+%Y%m%d-%H%M').txt"
+case "$OUT" in /*) ;; *) OUT="$PWD/$OUT";; esac  # (where it was started, before the cd below)
 : > "$OUT"
 HIDE_SED="$TMP/hide.sed"
 MDIRS="" MFILES=""
@@ -160,6 +175,9 @@ for m in "${MODEL_LIST[@]}"; do MDIRS="$MDIRS;$(cd "$(dirname "$m")" && pwd)"; M
 TEMPS="${TMPDIR:-}"; [ -d /tmp ] && TEMPS="$TEMPS;/tmp"; [ -d /var/tmp ] && TEMPS="$TEMPS;/var/tmp"
 HOSTS="$(hostname 2>/dev/null || uname -n);$(hostname -f 2>/dev/null)"
 build_hide "$HIDE_SED" "$MDIRS" "$ROOT" "$TEMPS" "${HOME:-}" "${USER:-$(id -un 2>/dev/null)}" "$HOSTS" "$MFILES"
+# (runz, serverz and gemm_check read their kernels from zero/kernels under the folder they start in: started from
+#  elsewhere, every run failed with "cannot open zero/kernels/gemm.cl")
+cd "$ROOT" || { echo "cannot enter $ROOT" >&2; exit 1; }
 add() {  # LINE: into the file and to the console, the names hidden; gpu_guard's lines left out
   dropped "$1" && return 0
   printf '%s\n' "$1" | hide | tee -a "$OUT"
@@ -207,6 +225,7 @@ step() {  # TITLE KEEP_REGEX ENV(k=v, or -) ARGS...: one runz run through gpu_gu
     add "(exit code $code)"
     while IFS= read -r l; do add "$l"; done < <(printf '%s\n' "$o" | grep -v 'gpu_guard: ' | tail -12)
   fi
+  STEP_OUT="$o"  # (the run's whole output: step S reads the GPU's PCI id from step A's)
 }
 
 # P: the proof that this card computes what the engine should. The logits of tests/gemm_golden.ps1's base and short
@@ -248,6 +267,12 @@ proof() {  # MODEL
       add "$(grep -v '^#' "$tsv" | head -1)"
       while IFS= read -r l; do add "$l"; done <<< "$bad"
     fi
+    # (why cases were skipped, counted by reason, a case's own MiB as N: #117's discrete cards skipped 936 of 1,006 and
+    #  the file could not say why)
+    while IFS= read -r l; do add "$l"; done < <(grep -v '^#' "$tsv" | awk -F'\t' '
+      NR > 1 && $8 == "skipped" { r = $20; gsub(/[0-9]+ MiB/, "N MiB", r); n[r]++ }
+      END { for (r in n) printf "%d\t%s\n", n[r], r }' | LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k2,2 | head -8 |
+      awk -F'\t' '{ print "skipped " $1 ": " $2 }')
   fi
   if [ $code -ne 0 ]; then
     add "(gemm_check exit code $code)"
@@ -305,14 +330,30 @@ spill_sets() {  # PC_WORDS: one line a set, NAME<TAB>ENV (k=v ..., or - for the 
     done
   fi
 }
+pc_kind() {  # A_OUTPUT: the kind of the GPU the runs use, then after a tab where it came from
+  # (from the PCI id runz printed in step A, "PCI id 0xb080", by zero-launcher.sh's own table, so the two agree: the
+  #  device the runs use, ZE_AFFINITY_MASK included; lspci's whole PC only when the id is missing. #117: a B390 that
+  #  lspci named "Device [8086:b080]" was read as Xe-LP, and a B60 picked from a B60 + A770 box took both cards' words)
+  local id integ=0 w fns
+  fns=$(sed -n '/^sw_kind_for_id() {/,/^}/p; /^sw_pc_kinds() {/,/^}/p' "$ROOT/zero-launcher.sh")
+  id=$(printf '%s\n' "$1" | sed -n -E 's/.*PCI id 0x([0-9a-fA-F]{4}).*/\1/p' | head -1)
+  # (the platform runz chose, the quoted one: the line's "platforms: ..." lists every platform, an iGPU's too when the
+  #  run is on a discrete card)
+  printf '%s\n' "$1" | grep -q 'platform "Intel(R) OpenCL Graphics (integrated)"' && integ=1
+  if [ -n "$id" ]; then
+    w=$(bash -c "$fns"$'\n'"sw_kind_for_id $id $integ" 2>/dev/null || true)
+    if [ -n "$w" ]; then printf '%s\tthe GPU the runs use, PCI id 0x%s' "$w" "$id"; return 0; fi
+  fi
+  w=$(bash -c "$fns"$'\n'"sw_pc_kinds" 2>/dev/null || true)
+  printf '%s\tlspci, every Intel GPU in this PC%s' "$w" "${id:+ (PCI id 0x$id not in the table)}"
+}
 spill_scan() {  # MODEL
-  local m="$1" pc sets n name envs o code sa sum forms="$TMP/spill-forms.tsv"
-  # (this PC's kind as the launcher reads it: zero-launcher.sh's own function, so the two agree)
-  pc=$(bash -c "source <(sed -n '/^sw_pc_kinds() {/,/^}/p' \"$ROOT/zero-launcher.sh\"); sw_pc_kinds" 2>/dev/null || true)
+  local m="$1" pc src sets n name envs o code sa sum forms="$TMP/spill-forms.tsv"
+  IFS=$'\t' read -r pc src <<< "$(pc_kind "${A_OUT:-}")"
   sets=$(spill_sets "$pc" | awk -F'\t' '!seen[$1]++')
   n=$(printf '%s\n' "$sets" | grep -c .)
   add ""
-  add "## S. spill scan (runz --spill-scan once a switch set; this PC: ${pc:-kind not known}; $n sets$([ "$FULL" = 1 ] && printf ', --full'))"
+  add "## S. spill scan (runz --spill-scan once a switch set; this PC: ${pc:-kind not known} (from $src); $n sets$([ "$FULL" = 1 ] && printf ', --full'))"
   : > "$forms"
   while IFS=$'\t' read -r name envs; do
     [ -n "$name" ] || continue
@@ -391,6 +432,7 @@ for m in "${MODEL_LIST[@]}"; do
   add "# model: $(basename "$m") ($(awk -v b="$(stat -c %s "$m")" 'BEGIN {printf "%.2f", b / 1073741824}') GB)"
   # (gemm-plan anywhere in a line: a glued fragment must not hide one)
   step "A. kernels (ARC_GEMM_PLAN=1)" '(gemm-plan|^inferzero:|^loaded:)' ARC_GEMM_PLAN=1 "$m" --bench-pp 512 --n 16
+  A_OUT="${STEP_OUT:-}"
   # P: the proof (the logits' hashes, gemm_check --quick)
   proof "$m"
   # S: the spill scan (every kernel form on this GPU, the driver's spill count; one run a switch set)
@@ -409,18 +451,34 @@ for m in "${MODEL_LIST[@]}"; do
   add "## F. memory (serverz --ctx auto)"
   LOG="$TMP/serverz.log"
   : > "$LOG"
+  local_t0=$SECONDS
   bash "$GUARD" --timeout 900 -- "$SERVERZ" -m "$m" --port 18999 --ctx auto > "$LOG" 2>&1 &
   GPID=$!
+  FSTATE=wait
   for _ in $(seq 1 1680); do
-    grep -q "listening on" "$LOG" 2>/dev/null && break
-    kill -0 "$GPID" 2>/dev/null || break
+    grep -q "listening on" "$LOG" 2>/dev/null && { FSTATE=listening; break; }
+    kill -0 "$GPID" 2>/dev/null || { FSTATE=ended; break; }
     sleep 0.5
   done
-  stop_server "$GPID"
+  FWAIT=$((SECONDS - local_t0))
+  stop_server "$GPID"; FRC=$?
   GPID=""
   while IFS= read -r l; do add "$(printf '%s' "$l" | sed -E 's/^[^ ]+ [^ ]+ [IWE] //')"; done \
     < <(grep -v 'gpu_guard: ' "$LOG" | grep -E 'memory \(--ctx auto\)|--ctx auto|loaded|context|error|failed' |
         sed -E 's/^[^ ]+ [^ ]+ [IWE] //' | awk '!seen[$0]++')  # (each line once, as the .ps1)
+  # (how the server's run ended, always a line: #117's Inkling F printed nothing, and a server that is killed (the
+  #  kernel's out-of-memory killer: exit code 137) or crashes prints none of the lines above)
+  case "$FSTATE" in
+    listening) add "(the server was listening after $FWAIT s; the kit stopped it)";;
+    ended)
+      # (killed: exit code 137, or under systemd-inhibit its "terminated by signal KILL" line and exit code 1)
+      FKILL=""; { [ "$FRC" = 137 ] || grep -q 'terminated by signal KILL' "$LOG"; } && FKILL=", killed (SIGKILL): on Linux often the out-of-memory killer, see dmesg"
+      add "(the server ended before listening, after $FWAIT s: exit code $FRC$FKILL$([ "$FRC" = 124 ] && printf ', gpu_guard timeout'); its last lines:)"
+      while IFS= read -r l; do add "  $l"; done < <(grep -v 'gpu_guard: ' "$LOG" | grep -v '^[[:space:]]*$' | tail -12);;
+    *)
+      add "(no \"listening on\" from the server after $FWAIT s: the kit stopped it; its last lines:)"
+      while IFS= read -r l; do add "  $l"; done < <(grep -v 'gpu_guard: ' "$LOG" | grep -v '^[[:space:]]*$' | tail -12);;
+  esac
   # E at depth: one prompt pass (ARC_BENCH_RUNS=1) of each length up to the limit F found, then 128 generated tokens
   if [ $DEPTH = 1 ] && [ $QUICK = 0 ]; then
     # (the context the server chose: its "loaded in ... | ctx N |" line. Not "--ctx auto: N tokens", the model list's
@@ -439,5 +497,8 @@ for m in "${MODEL_LIST[@]}"; do
     fi
   fi
 done
+add ""
+add "# end: the kit finished, $(date '+%Y-%m-%d %H:%M')"
+DONE=1
 echo
 echo "Done. Please attach this file to the GitHub issue: $OUT"

@@ -1118,6 +1118,13 @@ Each fused form in use: the unfused chain it replaces, its switch and default, w
 - **No switch, now tested by `gemm_check`** (merged 2026-11-28, e055af2): the qkv+z and router+shared stacks equal their separate products bit for bit (18 / 18 on the 4B, 36 / 36 on the 27B, at 1, 2-8 and prompt rows), and `moe_rg` equals decode + GEMM (9 / 9 on the 35B, three layers by three routings). `-DH8F`, the norm+quant family and `attn_prep` are the reference chain itself.
 - **Every fusion row now shows whether its form ran** (the golden `form` column). `ARC_GEMV_GU=1` and `ARC_GDN_FUSE2=1` are taken and equal base. Not taken, so no proof there: `H8_NORM` on the 9B and 27B, `H8_SWI` on the 27B (no H8 step). `ARC_BATCH=64` is a switch row (command-list batching), not a fusion.
 - **Found by `gemm_check`:** `add_norm_quant` (Gemma 4) differs from add_rmsnorm + rmsnorm_quant in the last bits, against its CHANGELOG claim ("Output is identical to the two separate kernels"): on the after-Phase-0 list. `moe_down_q` at 8 slots differs from 16 in the last bits (GROWS 4 against 1), which no claim covers: recorded behaviour. NVFP4's one-token gemv spills 512-2,912 bytes on Xe-LPG (no model takes it).
+- **To look at: `gemm_check`'s room beside a large model** (`zero/gemm_check.h` `gc_case`). A case runs only when its
+  buffers plus 1.5 GiB fit beside the model (the margin set after the 35B-A3B's expert cache left a head-sized case out
+  of memory on the laptop). On discrete cards the resident W8 copy filled that room until 2026-12-01 (#117, fixed:
+  `gemm_check` loads without it). lact-lab's A770 files (16 GB, the 35B-A3B at 21 GB) still skip 936 of 1,005 cases,
+  which may be a real lack of room. When the kit's per-reason counts come back ("skipped N: ..."), check whether the
+  1.5 GiB is more than a case needs (the case's own buffers are counted already; the margin covers the driver and the
+  kernels it builds), and whether the dense checks belong to a dense model there, as on the laptop.
 
 **Where fused GEMMs go in the shared layer** (design section 3.12):
 - A fused GEMM is **not a kernel of its own**. It's the shared GEMM stage plus a prologue (`Norm`, `Quant`, the H8

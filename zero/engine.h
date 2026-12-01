@@ -504,6 +504,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
 
   Engine(const std::string& path, const EngineOptions& o) : opt(o), f_(path), path_(path) {
     plan_dev_ = &zrt::D();  // (this engine's GPU: the caller set zrt::cur to it; ARC_GEMM_PLAN's memory line)
+    dev_bytes0_ = (double)plan_dev_->device_bytes.load();  // (what other engines on this GPU hold: w8_part_auto)
     // (a constructor that throws runs no destructor: what init() made on the GPU so far is freed here, or a failed
     //  model switch in the server would keep it until the process ends)
     try {

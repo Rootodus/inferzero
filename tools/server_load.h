@@ -379,15 +379,25 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
       // (the resident W8 of ARC_W8_PARTIAL_GB, made after the context in the room it left: a term of its own, taken
       //  from "left"; joshdev-de, issue #27: the line said 7.33 GiB left with 7.43 GiB of it in use)
       const double w8p = eng.w8_partial_bytes();
-      const double left = used_ctx.dev - used_ctx.keep - used_ctx.snap - used_ctx.reserve - used_ctx.weights -
-                          used_ctx.mtp - used_ctx.buffers - used_ctx.context - w8p;
+      // (one slot on one GPU: the loaded engine's own parts, not the dry plan's. The plan sized its buffers at the
+      //  default chunk while the load took another (mtp_trade_chunk: a B60's 27B at 262K, chunk 1024, ~1.2 GiB less),
+      //  and the resident W8 above was sized from what was really allocated: the line mixed the two and said "left
+      //  -0.53" where 0.65 GiB were free by the engine's count (skipzx, #117). Its weights hold the resident W8 copy
+      //  (made before mem_load_ is taken): a term of its own here)
+      Engine::MemParts mp{used_ctx.weights, used_ctx.mtp, used_ctx.buffers, used_ctx.context};
+      if (one) {
+        mp = eng.mem_parts(eng.ctx);
+        mp.weights = std::max(0.0, mp.weights - w8p);
+      }
+      const double left = used_ctx.dev - used_ctx.keep - used_ctx.snap - used_ctx.reserve - mp.weights - mp.mtp -
+                          mp.buffers - mp.context - w8p;
       char tail[96] = "";
       if (one && w8p > 0) snprintf(tail, sizeof tail, " + resident W8 %.2f + left %.2f", w8p / g, left / g);
       else if (one) snprintf(tail, sizeof tail, " + left %.2f", left / g);
       LOG_INF("memory (--ctx auto): device %.2f GiB = kept free %.2f + snapshots %.2f + encoders / speech %.2f + "
               "weights %.2f + MTP / drafter %.2f + buffers %.2f + context %.2f%s (%.1f MiB per 1K tokens)%s\n",
-              used_ctx.dev / g, used_ctx.keep / g, used_ctx.snap / g, used_ctx.reserve / g, used_ctx.weights / g,
-              used_ctx.mtp / g, used_ctx.buffers / g, used_ctx.context / g, one ? "" : " (one slot, one GPU)",
+              used_ctx.dev / g, used_ctx.keep / g, used_ctx.snap / g, used_ctx.reserve / g, mp.weights / g,
+              mp.mtp / g, mp.buffers / g, mp.context / g, one ? "" : " (one slot, one GPU)",
               used_ctx.per_1k / 1048576.0, tail);
     }
     zmet::loaded(alias, h.arch, eng.ctx, so.gpus, (double)eng.gpu_bytes);

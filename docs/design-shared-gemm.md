@@ -39,6 +39,32 @@ Non-goals:
 - Not a general BLAS. It covers the products inferzero has: int8 activations against GGUF weight types, plus the f16 / f32 / bf16 products that exist today.
 - Attention, DeltaNet, Inkling's controller and other non-GEMM kernels stay where they are.
 
+### 2a. Checkpoints: where the layer must show it pays
+
+The migration costs work before it gives speed. So that the cost can't keep growing without a return, three points must
+each be met before the next part starts (the user, 2026-12-01: "better this forward looking design leads to a faster
+and wider implementation"). A point that fails stops the migration. The design is then reviewed with the user before
+anything continues.
+
+1. **After Phase 2 (the 27B pilot): the same output from less code.**
+   - The 27B's logits are bit-identical to Phase 0's baseline: the laptop, and every GPU kind with a 27B kit file on
+     #117.
+   - The dense path through the layer has fewer kernels and fewer GEMM switches than before.
+   - Each routes.md row the pilot moves is "old deleted", not "both kept".
+   - The count before and after is in the review message.
+2. **The first speed gain through the layer: Inkling's experts on the tile GEMM** (item 7's first step, 1's table row
+   3.4x). Inkling's 4K prompt must be faster than its Phase 0 profile with the same KL:
+   - on the laptop;
+   - on at least one contributor card per family that has an Inkling kit file (Xe2 / B-series, Alchemist, an iGPU with
+     XMX).
+   The per-kernel shares of bandwidth and peak (`--prof`) say where the gain came from.
+3. **Wider without new GEMM code: Spark-X (Phase 3.1) and one GPU kind.**
+   - Spark-X runs through the layer with no kernel or GEMM switch of its own, within the KL limit.
+   - One GPU kind that today takes card checks gets its plan from its traits alone (3.2) and passes `gemm_check` and its
+     golden hashes. Candidates: the B390 / Panther Lake, or the 140T preset.
+
+Each point is recorded in docs/before-after.md with its numbers, as any speed or accuracy change is.
+
 ## 3. The design
 
 The architecture is oneDNN's GPU GEMM design (its `gemmstone` generator), mapped onto our files in 3.0. The sections after it describe each part, from the model's call down to the kernel.

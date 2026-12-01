@@ -553,8 +553,27 @@ sw_tipline() {  # ID: what it needs, goes with or excludes, the output, the cost
   [ -n "$c" ] && [ "$c" != none ] && p+=("Costs: $c.")
   printf '%s' "${p[*]}"
 }
-sw_pc_kinds() {  # this PC's words, from the PCI names of its Intel GPUs (lspci); nothing when lspci is missing
-  local names l k="" discrete=0 id
+sw_kind_for_id() {  # ID [INTEGRATED]: one GPU's words from its PCI device ID (hex, with or without 0x: runz prints
+  # "PCI id 0xb080"), the ranges the engine reads (zero/clrt.h: panther_lake, xe_lpg, bmg_g21); nothing for an ID
+  # outside them, or igpu-xe-lp when INTEGRATED is 1. scripts/pc-kinds.ps1's Get-KindsForId is the same table (change
+  # both together). (By ID first, 2026-12-01, #117: a B390 whose PCI name list is older than the card shows only
+  # "Device [8086:b080]" in lspci, and was read as Xe-LP)
+  local h="${1#0x}" v
+  h="${h#0X}"
+  [[ "$h" =~ ^[0-9a-fA-F]{1,4}$ ]] || { [ "${2:-0}" = 1 ] && printf 'igpu-xe-lp'; return 0; }
+  v=$((16#$h))
+  if [ $v -ge $((0xB080)) ] && [ $v -le $((0xB0BF)) ]; then printf 'igpu-xe2 igpu-ptl'          # Panther Lake: B370 / B390
+  elif [ $v -ge $((0x6400)) ] && [ $v -le $((0x64FF)) ]; then printf 'igpu-xe2'                # Lunar Lake: 130V / 140V
+  elif [ $v -eq $((0x7D51)) ] || [ $v -eq $((0x7DD1)) ]; then printf 'igpu-140t'               # Arrow Lake-H: the 140T
+  elif [ $v -ge $((0x7D00)) ] && [ $v -le $((0x7DFF)) ]; then printf 'igpu-xe-lpg'             # Meteor Lake, Arrow Lake-S
+  elif [ $v -eq $((0x56A0)) ]; then printf 'alchemist alchemist-a770'                          # Alchemist (DG2): the A770
+  elif [ $v -ge $((0x5690)) ] && [ $v -le $((0x56FF)) ]; then printf 'alchemist'
+  elif [ $v -ge $((0xE200)) ] && [ $v -le $((0xE2FF)) ]; then printf 'b-series'                # Battlemage: B580 ... Pro B70
+  elif [ "${2:-0}" = 1 ]; then printf 'igpu-xe-lp'
+  fi
+}
+sw_pc_kinds() {  # this PC's words, from the PCI IDs and names of its Intel GPUs (lspci); nothing when lspci is missing
+  local names l k="" discrete=0 id w dids=""
   # (lspci -nn: the PCI device IDs too, 2026-11-27. The iGPUs by ID as the engine's zrt::xe_lpg: 0x7D51 / 0x7DD1 the
   #  Arc 140T (Arrow Lake-H, 8-lane XMX), any other 0x7Dxx Xe-LPG (Meteor Lake, Arrow Lake-S), any other Intel iGPU
   #  Xe-LP (Iris Xe, UHD). By name before: "Arrow Lake" took Arrow Lake-S for the 140T, and Xe-LP had no kind)
@@ -562,22 +581,22 @@ sw_pc_kinds() {  # this PC's words, from the PCI names of its Intel GPUs (lspci)
   while IFS= read -r l; do
     [ -n "$l" ] || continue
     id=""; [[ "$l" =~ 8086:([0-9a-fA-F]{4}) ]] && id=$(printf '%s' "${BASH_REMATCH[1]}" | tr 'A-F' 'a-f')
-    if [[ "$l" =~ B3[0-9]0|140V|130V|Lunar|Panther ]]; then k+=" igpu-xe2"; [[ "$l" =~ B3[0-9]0|Panther ]] && k+=" igpu-ptl"
+    w=""; [ -n "$id" ] && w=$(sw_kind_for_id "$id")
+    if [ -n "$w" ]; then k+=" $w"; [[ " $w " =~ \ (alchemist|b-series)\  ]] && { discrete=$((discrete + 1)); dids+=" $id"; }
+    elif [[ "$l" =~ B3[0-9]0|140V|130V|Lunar|Panther ]]; then k+=" igpu-xe2"; [[ "$l" =~ B3[0-9]0|Panther ]] && k+=" igpu-ptl"
     elif [[ "$l" =~ 140T ]] || [ "$id" = 7d51 ] || [ "$id" = 7dd1 ]; then k+=" igpu-140t"
-    elif [[ "$l" =~ DG2|Alchemist|A[0-9]{3}[^0-9] ]]; then k+=" alchemist"; discrete=$((discrete + 1))
+    elif [[ "$l" =~ DG2|Alchemist|A[0-9]{3}[^0-9] ]]; then k+=" alchemist"; discrete=$((discrete + 1)); dids+=" ${id:-?}"
       [[ "$l" =~ A770 ]] && k+=" alchemist-a770"  # (best-setups.tsv's need a770: the only Alchemist with 16 GB, #99)
-    elif [[ "$l" =~ Battlemage|BMG|B[0-9]{2,3}[^0-9] ]]; then k+=" b-series"; discrete=$((discrete + 1))
+    elif [[ "$l" =~ Battlemage|BMG|B[0-9]{2,3}[^0-9] ]]; then k+=" b-series"; discrete=$((discrete + 1)); dids+=" ${id:-?}"
     elif [[ "$l" =~ ^00:02\.0 ]]; then  # (an Intel iGPU is always 00:02.0: a Max / Flex card or another device unmatched
       [[ "$id" == 7d* ]] && k+=" igpu-xe-lpg" || k+=" igpu-xe-lp"  #  above gets no kind, as before; the Researcher's review)
     fi
   done <<< "$names"
   [ $discrete -gt 1 ] && k+=" multi-gpu"
   # (multi-same: those cards all of one PCI device ID, the only ones tensor parallel takes together)
-  if [ $discrete -gt 1 ]; then
-    local ids
-    ids=$(lspci -nn 2>/dev/null | grep -Ei 'vga|display|3d' | grep -i intel | grep -Evi 'B3[0-9]0|140V|130V|140T|Lunar|Panther|Arrow Lake|Meteor' |
-      grep -Ei 'DG2|Alchemist|A[0-9]{3}[^0-9]|Battlemage|BMG|B[0-9]{2,3}[^0-9]' | grep -o '8086:[0-9a-fA-F]\{4\}' | sort -u | wc -l)
-    [ "$ids" = 1 ] && k+=" multi-same"
+  #  (the discrete cards' IDs as the loop found them, by ID or by name: an unnamed "Device [8086:e211]" counts too)
+  if [ $discrete -gt 1 ] && [[ "$dids" != *"?"* ]] && [ "$(printf '%s\n' $dids | sort -u | wc -l)" = 1 ]; then
+    k+=" multi-same"
   fi
   printf '%s' "$(printf '%s\n' $k | sort -u | tr '\n' ' ' | sed 's/ $//')"
 }

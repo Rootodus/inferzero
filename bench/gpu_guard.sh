@@ -49,9 +49,23 @@ if [ -z "${ARC_GPU_WAIT_S:-}" ]; then
 fi
 echo "gpu_guard: $*  (timeout $TIMEOUT s, ARC_GPU_WAIT_S $ARC_GPU_WAIT_S, log $LOG)"
 inhibit=()
-command -v systemd-inhibit >/dev/null 2>&1 && inhibit=(systemd-inhibit --what=idle:sleep --who=gpu_guard --why="a GPU test run")
-# (a process group of its own, so the kill reaches the whole tree)
-setsid "${inhibit[@]}" "$@" > >(tee "$LOG") 2> >(tee "$LOG.err" >&2) &
+if command -v systemd-inhibit >/dev/null 2>&1; then
+  # (probed once: over SSH polkit can refuse it without an interactive session, and in a container there may be no
+  #  system bus; a refused inhibit made every run fail with exit 1, so the run goes on without it)
+  # (never a password prompt, and at most 10 s: a polkit waiting for an agent must not hold the guard before its own
+  #  timer starts)
+  ask=(); systemd-inhibit --help 2>/dev/null | grep -q -- '--no-ask-password' && ask=(--no-ask-password)
+  lim=(); command -v timeout >/dev/null 2>&1 && lim=(timeout 10)
+  if ${lim[@]+"${lim[@]}"} systemd-inhibit ${ask[@]+"${ask[@]}"} --what=idle:sleep --who=gpu_guard --why="probe" true \
+       >/dev/null 2>&1 </dev/null; then
+    inhibit=(systemd-inhibit ${ask[@]+"${ask[@]}"} --what=idle:sleep --who=gpu_guard --why="a GPU test run")
+  else
+    echo "gpu_guard: warning: systemd-inhibit is refused here (polkit or no system bus): running without it, keep the machine awake" >&2
+  fi
+fi
+# (a process group of its own, so the kill reaches the whole tree; the empty-array form keeps bash before 4.4 from
+#  calling an empty inhibit unbound under set -u)
+setsid ${inhibit[@]+"${inhibit[@]}"} "$@" > >(tee "$LOG") 2> >(tee "$LOG.err" >&2) &
 pid=$!
 trap 'kill -TERM -- -$pid 2>/dev/null' INT TERM
 t=0

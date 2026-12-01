@@ -189,7 +189,7 @@ For our own GPU tests, mostly the laptop's:
 ```
 
 1. **Refuses to start** when the marker is from this boot, or when another GPU job is running. That means one of the GPU programs (`runz`, `serverz`, `attn_bench`, `xw_peak`, `gpu_bench`, `ref_forward`), or a lock file `~/.inferzero/gpu_guard.lock` held by a live PID. A lock whose PID is gone is stale and is removed.
-2. **Keeps the machine and the screen awake** for the run: `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)`, a request of this process only, not a settings change. Released at the end, also on Ctrl+C (`try / finally`).
+2. **Keeps the machine and the screen awake** for the run: `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)`, a request of this process only, not a settings change. Released at the end, also on Ctrl+C (`try / finally`). On Linux, `systemd-inhibit` when it is there. It is tried once first: over SSH polkit can refuse it, and in a container there may be no system bus. When it is refused, the run goes on without it and one warning line says so.
 3. **Runs the command** with its output to the console and a log file, and returns its exit code.
 4. **On timeout:** kills the process tree. If it is still alive 10 s later (stuck in the driver), it writes the marker with `kind=hang, killed=no` and says so; no further runs start.
 5. Exit code 3 or 4 from the command means the marker is there: it prints it and stops.
