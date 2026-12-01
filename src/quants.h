@@ -526,7 +526,7 @@ inline std::vector<uint8_t> quantize_rows_iq4_nl(const float* src, int N, int K)
         }
       };
       float sqx, sq2;
-      fit(v0 / mx, L, sqx, sq2);  // (d = -max / values[0]: id = values[0] / max)
+      fit(-v0 / mx, L, sqx, sq2);  // ggml's first try: d = -max / values[0], id = -values[0] / max (the grid's positive end)
       d = sq2 > 0 ? sqx / sq2 : 0;
       float best = d * sqx;
       for (int t = -7; t <= 7; ++t) {
