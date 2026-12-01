@@ -369,7 +369,40 @@ struct ExpertStore {
   //  recipe joins the file's fingerprint only when set, so every other model's expert file keeps its name and bytes)
   bool float_to_q8 = false;
   static bool is_float_type(uint32_t t) { return t == GGML_BF16 || t == GGML_F16 || t == GGML_F32; }
-  uint32_t rec_type(uint32_t t) const { return float_to_q8 && is_float_type(t) ? (uint32_t)GGML_Q8_0 : t; }
+  // (2026-12-01, step 1 of NVFP4 converted at load (plan item 7): NVFP4 experts written as records of a standard type,
+  //  each row expanded to f32 (exact) and quantized again, as float experts are made Q8_0 above. ARC_NVFP4_AS=q8_0 /
+  //  q5_0 / iq4_nl picks the type while the KL table decides it; unset: NVFP4 records as before. The engine's expert
+  //  types (engine_inkling.h, engine_stream.h) map through the same function, so the kernels read what was written)
+  static uint32_t nvfp4_as() {
+    static const uint32_t t = [] {
+      const char* e = getenv("ARC_NVFP4_AS");
+      if (!e || !*e) return 0u;
+      std::string s(e);
+      for (char& c : s) c = (char)tolower((unsigned char)c);
+      if (s == "q8_0") return (uint32_t)GGML_Q8_0;
+      if (s == "q5_0") return (uint32_t)GGML_Q5_0;
+      if (s == "iq4_nl") return (uint32_t)GGML_IQ4_NL;
+      zlog::eprintf("inferzero: ARC_NVFP4_AS=%s: q8_0, q5_0 or iq4_nl; NVFP4 experts kept as they are\n", e);
+      return 0u;
+    }();
+    return t;
+  }
+  // the type a source tensor's records take (also the engine's expert type for the kernels)
+  static uint32_t rec_type_of(uint32_t t, bool float_q8) {
+    if (float_q8 && is_float_type(t)) return (uint32_t)GGML_Q8_0;
+    if (t == GGML_NVFP4 && nvfp4_as()) return nvfp4_as();
+    return t;
+  }
+  uint32_t rec_type(uint32_t t) const { return rec_type_of(t, float_to_q8); }
+  // a row of K f32 values (K a multiple of 32) as the record type's blocks
+  static std::vector<uint8_t> quantize_row_as(uint32_t ty, const float* x, int K) {
+    switch (ty) {
+      case GGML_Q8_0: return quantize_rows_q8_0(x, 1, K);
+      case GGML_Q5_0: return quantize_rows_q5_0(x, 1, K);
+      case GGML_IQ4_NL: return quantize_rows_iq4_nl(x, 1, K);
+      default: throw std::runtime_error(std::string("expert file: no quantizer for ") + ggml_type_name(ty));
+    }
+  }
   void open_or_build(const GgufFile& f, const std::string& gguf_path, const std::vector<std::string>& prefixes, int n_exp,
                      const std::string& fixed_path = "") {
     n_expert = n_exp;
@@ -386,6 +419,17 @@ struct ExpertStore {
     mix(name.data(), name.size());
     mix(&kVersion, 4);
     if (float_to_q8) mix("float experts as Q8_0", 21);
+    // (NVFP4 experts converted: the type in the recipe, so a file of NVFP4 records, or of another type, is never taken
+    //  for this one; only a model with NVFP4 experts, so every other file keeps its name)
+    if (nvfp4_as()) {
+      bool has = false;
+      for (const std::string& p : prefixes)
+        for (int i = 0; i < 3 && !p.empty() && !has; ++i) has = src(f, p, i).t->type == GGML_NVFP4;
+      if (has) {
+        const std::string r = std::string("nvfp4 as ") + ggml_type_name(nvfp4_as());
+        mix(r.data(), r.size());
+      }
+    }
     char hex[17];
     snprintf(hex, sizeof hex, "%016llx", (unsigned long long)fp);
     const std::string file = name + "-" + std::string(hex).substr(0, 8) + ".experts";
@@ -986,7 +1030,7 @@ struct ExpertStore {
           for (int i = 0; i < 3; ++i) {
             const uint32_t ty = L.type[i];
             const size_t sbb = gguf_sb_bytes(ty), bp = raw_padded_sb_bytes(ty);
-            if (t[i]->type != ty) {  // (float_to_q8: a float source written as Q8_0 rows, row by row)
+            if (t[i]->type != ty) {  // (float_to_q8 / nvfp4_as: a source written as another type's rows, row by row)
               const int K = (int)t[i]->dims[0], rows = (int)m[i].rows;
               const size_t row1 = (size_t)(e0 + j) * m[i].per + m[i].row0 - lo_row[i];
               // (a row of K values is K / blk x bytes in the source; K not a multiple of 256 (the tiny file's FFN 128) padded
@@ -999,7 +1043,7 @@ struct ExpertStore {
               std::vector<uint8_t> q;
               for (int r = 0; r < rows; ++r) {
                 dequant_row(t[i]->type, base[i] + (row1 + r) * srow, K, fr.data());
-                q = quantize_rows_q8_0(fr.data(), 1, Kp);
+                q = quantize_row_as(ty, fr.data(), Kp);
                 for (int sb = 0; sb < nsr; ++sb) gpu_raw_sb(ty, q.data() + (size_t)sb * sbb, dst + ((size_t)r * nsr + sb) * bp);
               }
               dst += L.part[i];

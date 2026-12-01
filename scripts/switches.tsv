@@ -264,6 +264,7 @@ ARC_NPU_DOWN	the NPU	yes	docs	registry row
 ARC_NPU_MIN	the NPU	yes	docs	registry row
 ARC_NPU_QKV	the NPU	yes	docs	registry row
 ARC_NPU_SHARE	the NPU	yes	kind	registry row
+ARC_NVFP4_AS	the experts	yes	none	decide in item 7: an opt-in form, kept or deleted with its check
 ARC_NVFP4_FOLD	the experts	yes	docs	retire
 ARC_PACK_CHECK	tests	no	docs	stays: the failsafe
 ARC_PROF	logs, profiles and the KL tools	no	userdoc	stays: a documented diagnostic

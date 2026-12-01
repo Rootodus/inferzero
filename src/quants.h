@@ -488,6 +488,64 @@ inline std::vector<uint8_t> quantize_rows_q5_0(const float* src, int N, int K) {
   return out;
 }
 
+// rows of K floats to IQ4_NL blocks (32 values: an f16 scale, then value j's 4-bit index into kvalues_iq4nl in byte j's
+// low nibble and value j + 16's in its high one), as ggml's quantize_row_iq4_nl_impl without an importance matrix:
+// the weights x^2, the scale from the value of largest magnitude, then 15 scales around it tried and the one whose
+// least-squares fit is best kept. Every block on its own, no state between them: the same bytes on every run and any
+// thread count (2026-12-01, NVFP4 experts converted at load: ExpertStore::rec_type)
+inline std::vector<uint8_t> quantize_rows_iq4_nl(const float* src, int N, int K) {
+  std::vector<uint8_t> out((size_t)N * (K / 32) * 18);
+  auto nearest = [](float x) {
+    int best = 0;
+    float bd = std::fabs(x - (float)kvalues_iq4nl[0]);
+    for (int c = 1; c < 16; ++c) {
+      const float dd = std::fabs(x - (float)kvalues_iq4nl[c]);
+      if (dd < bd) bd = dd, best = c;
+    }
+    return best;
+  };
+  for (size_t b = 0; b < (size_t)N * (K / 32); ++b) {
+    const float* v = src + b * 32;
+    uint8_t* blk = out.data() + b * 18;
+    float amax = 0, mx = 0;
+    for (int i = 0; i < 32; ++i)
+      if (std::fabs(v[i]) > amax) amax = std::fabs(v[i]), mx = v[i];
+    uint8_t L[32] = {};
+    float d = 0;
+    if (amax > 1e-30f) {
+      float w[32];
+      for (int i = 0; i < 32; ++i) w[i] = v[i] * v[i];
+      const float v0 = (float)kvalues_iq4nl[0];
+      auto fit = [&](float id, uint8_t* Lt, float& sqx, float& sq2) {
+        sqx = 0, sq2 = 0;
+        for (int i = 0; i < 32; ++i) {
+          const int l = nearest(id * v[i]);
+          Lt[i] = (uint8_t)l;
+          const float q = (float)kvalues_iq4nl[l];
+          sqx += w[i] * q * v[i], sq2 += w[i] * q * q;
+        }
+      };
+      float sqx, sq2;
+      fit(v0 / mx, L, sqx, sq2);  // (d = -max / values[0]: id = values[0] / max)
+      d = sq2 > 0 ? sqx / sq2 : 0;
+      float best = d * sqx;
+      for (int t = -7; t <= 7; ++t) {
+        uint8_t Lt[32];
+        float tqx, tq2;
+        fit(((float)t + v0) / mx, Lt, tqx, tq2);
+        if (tq2 > 0 && tqx * tqx > best * tq2) {
+          d = tqx / tq2, best = d * tqx;
+          memcpy(L, Lt, 32);
+        }
+      }
+    }
+    const uint16_t dh = f32_to_fp16(d);
+    memcpy(blk, &dh, 2);
+    for (int i = 0; i < 16; ++i) blk[2 + i] = (uint8_t)(L[i] | (L[i + 16] << 4));
+  }
+  return out;
+}
+
 // Q3_K superblock (hmask[32], qs[64], 12 bytes of 6-bit scales, f16 d) to 256 floats, as llama.cpp.
 inline void dequant_q3_k(const uint8_t* p, float* y) {
   const uint8_t *hm = p, *q = p + 32;

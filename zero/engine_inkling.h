@@ -388,7 +388,8 @@
       // (I1.7 step 5: the engine's layer entry for layer_moe, streamed: the records' types (gate, up, down), as
       //  ExpertStore lays them out from the fused gate_up tensor; the experts' addresses come from the cache's table)
       if (ink_streamed_) {
-        auto rt = [](uint32_t t) { return ExpertStore::is_float_type(t) ? (uint32_t)GGML_Q8_0 : t; };
+        // (the store's own mapping: float experts as Q8_0, NVFP4 ones as ARC_NVFP4_AS's type when set)
+        auto rt = [](uint32_t t) { return ExpertStore::rec_type_of(t, true); };
         layers_[il].ex_type[0] = layers_[il].ex_type[1] = rt(L.gu_type);
         layers_[il].ex_type[2] = rt(L.dn_type);
       }

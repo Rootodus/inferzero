@@ -82,7 +82,7 @@ $rules = @(
   @('^(GEMV|GV|HEAD_Q)', 'the generation GEMVs and the head', 'yes'),
   @('^(ATTN_|FA_|QWEN_DSPLIT|QWEN_DS_S|QWEN_PS)', 'attention', 'yes'),
   @('^(GDN_|CONV_GRF)', 'DeltaNet', 'yes'),
-  @('^(MOE_|TP_RG_GU|G4_RG_GU|G4_RTILE|NVFP4_FOLD)', 'the experts', 'yes'),
+  @('^(MOE_|TP_RG_GU|G4_RG_GU|G4_RTILE|NVFP4_FOLD|NVFP4_AS)', 'the experts', 'yes'),
   @('^(XCACHE_GB|XRAM_|XBUF|XBUILD_|XCOPY|XPF_MIN|XPLACE|XSTAGE|XTMP_DAYS|XWARM|XLIST_SYNC|ZERO_NO_STREAM|XSPLIT|XALL|XCPU|XDEEP_MIN)', 'the expert cache and its file', 'no'),
   @('^(TP_)', 'multi-GPU', 'no'),
   @('^(DIST_KEEP)', 'packaging and setup', 'no'),
@@ -165,6 +165,7 @@ foreach ($k in @("INK_ATTN_PP", "INK_ATTN_PP_TT")) { $overrides[$k] = $item7 }  
 foreach ($k in @("INK_ATTN_PP", "INK_ATTN_PP_TT")) { $overrides[$k] = $item7 }  # (fix/ink-attn-pp-r)
 foreach ($k in @("INK_ATTN_PS", "INK_ATTN_QB", "INK_ATTN_QB_QPS", "INK_ATTN_QB_ROWS")) { $overrides[$k] = $item7 }  # (fix/ink-attn-split-r)
 foreach ($k in @("INK_CTRL_TILE")) { $overrides[$k] = $item7 }  # (fix/ink-ctrl-gemm-r)
+foreach ($k in @("NVFP4_AS")) { $overrides[$k] = $item7 }  # (fix/nvfp4-convert: the type, decided by its KL table)
 $rows = New-Object System.Collections.ArrayList
 $none = 0
 $guard = @()  # (a switch users set whose fate would drop it)

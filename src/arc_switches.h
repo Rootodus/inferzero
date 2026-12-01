@@ -268,6 +268,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_NPU_MIN",
     "ARC_NPU_QKV",
     "ARC_NPU_SHARE",
+    "ARC_NVFP4_AS",
     "ARC_NVFP4_FOLD",
     "ARC_PACK_CHECK",
     "ARC_PROF",

@@ -667,9 +667,12 @@
         if (!is_w8_type(t.type))
           throw std::runtime_error("unsupported expert tensor " + t.name + " (" + ggml_type_name(t.type) + ")");
         if (K % 256 && !stream_) throw std::runtime_error("this model runs with expert streaming only");
+        // (streamed: the expert file's record type, NVFP4 as ARC_NVFP4_AS's type when set (ExpertStore::rec_type_of);
+        //  uploaded whole: the tensor's own)
+        const uint32_t rt = stream_ ? ExpertStore::rec_type_of(t.type, false) : t.type;
         if (!stream_) L.ex_q[i] = upload_padded(t.type, t.data, t.nbytes);
-        else stream_bytes_ += t.dims[1] * t.dims[2] * (padded_k((int)K) / 256) * raw_padded_sb_bytes(t.type);
-        L.ex_type[i] = t.type;
+        else stream_bytes_ += t.dims[1] * t.dims[2] * (padded_k((int)K) / 256) * raw_padded_sb_bytes(rt);
+        L.ex_type[i] = rt;
       }
       if (L.ex_type[0] != L.ex_type[1]) throw std::runtime_error("MoE: gate and up experts of different types");
       return;
