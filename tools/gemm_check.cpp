@@ -151,6 +151,10 @@ static int run(int argc, char** argv) {
   if (!getenv("ARC_W8_PARTIAL_GB")) plat::set_env("ARC_W8_PARTIAL_GB", "0");
   EngineOptions eo;
   eo.ctx = 4096;  // (the checks need no context: the smallest a model takes leaves the most room for their weights)
+  // (a MoE model's expert cache at 1 GiB unless ARC_XCACHE_GB is set: the automatic size fills what the model leaves, so
+  //  a 16 GB card's cases were "no room on the GPU", the A770's 35B-A3B 832 of 1,005 (#117). The expert checks run the
+  //  model's own expert layers through the cache, a miss streamed in as in any run: the same values in a smaller cache)
+  if (!getenv("ARC_XCACHE_GB")) eo.expert_cache_gb = 1.0;
   Engine eng(model, eo);
   const auto t0 = std::chrono::steady_clock::now();
   std::vector<Engine::GcRow> rows = eng.gemm_check(o);

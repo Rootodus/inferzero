@@ -429,7 +429,8 @@ add "switches cleared for the runs: ${CLEARED:--}"
 RUNS=2; [ $QUICK = 1 ] && RUNS=1
 for m in "${MODEL_LIST[@]}"; do
   add ""
-  add "# model: $(basename "$m") ($(awk -v b="$(stat -c %s "$m")" 'BEGIN {printf "%.2f", b / 1073741824}') GB)"
+  # (stat -L: the file a symbolic link points to; without it a linked model said "(0.00 GB)", MaineTim's B60, #117)
+  add "# model: $(basename "$m") ($(awk -v b="$(stat -L -c %s "$m")" 'BEGIN {printf "%.2f", b / 1073741824}') GB)"
   # (gemm-plan anywhere in a line: a glued fragment must not hide one)
   step "A. kernels (ARC_GEMM_PLAN=1)" '(gemm-plan|^inferzero:|^loaded:)' ARC_GEMM_PLAN=1 "$m" --bench-pp 512 --n 16
   A_OUT="${STEP_OUT:-}"

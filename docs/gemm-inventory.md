@@ -1125,6 +1125,13 @@ Each fused form in use: the unfused chain it replaces, its switch and default, w
   which may be a real lack of room. When the kit's per-reason counts come back ("skipped N: ..."), check whether the
   1.5 GiB is more than a case needs (the case's own buffers are counted already; the margin covers the driver and the
   kernels it builds), and whether the dense checks belong to a dense model there, as on the laptop.
+- **To look at: one position at 0.14-0.16 KL through the per-tile expert kernels** (`moe_gateup_q` / `moe_down_q`;
+  2026-12-01, the laptop, 480 tokens of USAGE.md against ref_forward). The 35B-A3B's generation path (per tile):
+  position 130 at 0.161 (mean 0.0048); its prompt with every chunk per tile (`ARC_MOE_RG_MIN=1000000`): the same
+  position at 0.140, against 0.048 through `moe_rg`. Inkling 2 Mini with its prompt per tile: position 126 at 0.149
+  (under 0.015 through `moe_rg`). The mean and the same-top-token share pass on both; the max is one position. Next: that
+  position's expert outputs, per tile against `moe_rg`, to see whether one expert's sums lose precision there (an f16
+  step or a scale in the per-tile path).
 
 **Where fused GEMMs go in the shared layer** (design section 3.12):
 - A fused GEMM is **not a kernel of its own**. It's the shared GEMM stage plus a prologue (`Norm`, `Quant`, the H8

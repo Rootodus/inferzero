@@ -1450,6 +1450,14 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
 #include "engine_load_gemma.h"  // (the Gemma 4 weights)
 #include "engine_alloc.h"  // (the activation buffers and the memory plan)
   bool nv16_said_ = false;  // (the NVFP4 per-16 line said: engine_moe.h)
+  bool gu2_said_ = false;   // (the ARC_MOE_GU2 line said: engine_moe.h)
+  bool ink_down_tile_said_ = false;  // (ARC_INK_DOWN_TILE's line said: engine_moe.h)
+  // ARC_MOE_GU_MC rounded down to a power of two in 1..16 (it must divide the tile's slots, TM)
+  static int gu_mc_pow2(int v) {
+    int p = 1;
+    while (p * 2 <= std::min(v, 16)) p *= 2;
+    return p;
+  }
   // true the first time for this tag on this kind of GPU (cl_.device_id) in the process: a line about the GPU, said
   // once for each GPU of a layer split of unlike cards, not only for the first (audit 2026-11-23)
   bool first_for_device(const char* tag) const {

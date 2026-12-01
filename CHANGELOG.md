@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-01 (unreleased): MoE expert tiles without spills on iGPUs
+
+- **`gemm_check` runs most of its cases on a 16 GB card with a MoE model** (the kit's proof step). It loads the model
+  with a 1 GiB expert cache (unless `ARC_XCACHE_GB` is set): the automatic size filled the card, and an A770 with the
+  35B-A3B skipped 832 of 1,005 cases for lack of room. The expert checks run through the smaller cache with the same
+  values.
+- **The Linux kit gives a linked model's size** (`stat -L`): a model reached through a symbolic link said "0.00 GB".
+
+- **Inkling 2 prompts faster on integrated GPUs.** The experts' down projection of prompt chunks runs per tile instead
+  of `moe_rg`: on a Core Ultra 5 125H, Inkling 2 Mini UD-IQ4_XS's 512-token prompt 67 -> 95 tok/s, 4,096 tokens 45 ->
+  56. Its NVFP4 experts are now read exactly per 16 there too, so the numbers change a little: against an f32
+  reference the KL mean is 0.0037 (0.0035 before) and the top token agrees as often or more, with one position's KL at
+  0.15 (the per-tile kernels' own, which generation already uses). `ARC_INK_DOWN_TILE=0` turns it off; on a discrete
+  card `ARC_INK_DOWN_TILE=1` turns it on (not measured there yet).
+
+- **The MoE expert tiles of small batches no longer spill on integrated GPUs** (the 35B-A3B, Inkling 2 Mini): for up
+  to 8 rows they work through K in two passes, the gate's sums then the up's. On the laptop the spilling kernel forms
+  fall from 9 to 5 (35B) and 14 to 5 (Inkling); speed and answers are unchanged (bit for bit). `ARC_MOE_GU2=0` turns
+  it off, `ARC_MOE_GU2=1` uses it for every chunk (prompts too). Measured on a Core Ultra 5 125H only: the other iGPUs
+  (Arc 140T, 140V, B390, Iris Xe, the Xe-LPG desktops) take it too, with the same answers, at a speed not measured yet.
+- **`ARC_MOE_GRF=256` now also gives the MoE down projection's prompt tiles 256 registers** (8 and 16 tokens a tile),
+  as it did gate / up's before: a setting of 256 from the tuner or the catalog changes one more kernel.
+
 ## 2026-12-01 (unreleased): the server's memory line and --ctx auto's saved sizes
 
 - **The server's memory line shows what the loaded model really takes** (`memory (--ctx auto): ...`). It took its

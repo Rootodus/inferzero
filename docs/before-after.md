@@ -80,6 +80,42 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-01, Inkling 2's prompt expert down projection per tile, on by default on integrated GPUs
+  (`ARC_INK_DOWN_TILE`)** (`zero/engine_moe.h`: chunks of more than 8 rows take `moe_down_q` instead of `moe_rg`;
+  `ARC_INK_DOWN_TILE=0` off; `=1` also where XMX is off or the down experts are NVFP4 on a discrete card, not measured
+  there yet; `ARC_MOE_RG_MIN` set decides instead). Laptop, Inkling 2 Mini UD-IQ4_XS (NVFP4 experts in layers 0-19,
+  so these are the NVFP4 path's figures: exact per 16 instead of `moe_rg`'s fold per 32), `runz --bench-pp N --n 1`,
+  off / on / on / off:
+  - pp512: 67.5 / 96.4 / 93.9 / 66.0 tok/s (+43 %).
+  - pp4096: 44.5 / 54.5 / 57.2 / 46.6 tok/s (+23 %).
+  - Answers: KL against f32 (ref_forward, 480 tokens of USAGE.md, the prompt path, one chunk of 480 rows): mean 0.00353
+    -> 0.00370, the same top token without the reference's near-ties 452 / 463 (97.6 %) -> 454 / 463 (98.1 %), max
+    0.040 (position 24) -> 0.149 (position 126). The max is the per-tile kernels' own: main with every chunk per tile
+    (`ARC_MOE_RG_MIN=1000000`) gives the same numbers, and the 35B-A3B's generation, per tile already, has 0.161 at one
+    position (docs/gemm-inventory.md). Switch off: bit for bit (golden base / short on Inkling and the 35B).
+    Generation's kernels are not touched (the short prompt's logits equal main's with it on).
+  - Spills: with it on `moe_rg`'s form (768 bytes) is not built; the per-tile forms it takes spill 0.
+  - Memory: none. Golden's Inkling base hash on an integrated GPU changes with it (8C9B0CF29F635EFC ->
+    DE5E8415DE35CD96); `ARC_INK_DOWN_TILE=0` gives the old one.
+
+- **2026-12-01, the MoE expert tiles in two passes over K on iGPUs for up to 8 rows (`ARC_MOE_GU2`)**
+  (`zero/engine_moe.h`, `zero/kernels/decode_moe.cl` `-DGU_TWO`: the gate's sums, then the up's, `ARC_MOE_GU_MC` slots
+  a pass). On by default on an integrated GPU for 8 rows or fewer; `ARC_MOE_GU2=0` off, `=1` every chunk. Laptop,
+  `runz --bench-pp 512 --n 128`, off / on / on / off:
+  - Inkling 2 Mini UD-IQ4_XS: tg128 9.00 / 9.00 / 9.05 / 9.05 tok/s, pp512 67.2 / 66.5 / 68.4 / 69.3: no change.
+    `--prof-gen`: `moe_gateup` 599.6 -> 595.1 ms, `moe_down` 336.7 -> 335.3 ms of 3.1 s.
+  - Qwen3.6 35B-A3B UD-IQ4_XS: tg128 21.95 / 21.76 / 22.02 / 22.05, pp512 541.8 / 538.9 / 542.8 / 539.8: no change.
+  - Spills (`runz --spill-scan --spill-depth 0`, main against this): the 35B's spilling kernel forms 9 -> 5 (3 with
+    `=1`), Inkling's 14 -> 5 (1 with `=1`); every expert tile form that spilled builds with `-DGU_TWO` and spills 0.
+  - Answers: bit-identical. Golden's base and short `--dump-logits` on the 4B, the 35B and Inkling with the switch off,
+    at its default and at `=1` all equal main's baseline (2026-12-01, 347b454); the log lines show `-DGU_TWO` built (TM
+    4 and, with `=1`, 16).
+  - Memory: none.
+  - Not measured: the other integrated GPUs (Arc 140T, 140V, B390, Iris Xe, the Xe-LPG desktops). The default changes
+    their generation build too, bit-identically, at a speed their next kit files will show.
+  - Also in this change: `ARC_MOE_GRF=256` gives the down projection's prompt tiles (TM 8 / 16) 256 registers too, as
+    gate / up had them; not measured here (the default is 128).
+
 - **2026-11-30, the Arc 140T preset: `ARC_140T_BIG` on by default** (`zero/xe2/engine_xw.h` `p140_big_env`; the user,
   "make ARC_140T_BIG the default"; `ARC_140T_BIG=0` turns it off). The preset's prompt GEMMs take the big tile with
   PascalSoftwares' sweep settings: 32 x 32, 4 x 8 sub-groups, `EPI2`, `PTR`, one chunk a stage, `ARC_GEMM_RG` 2 from

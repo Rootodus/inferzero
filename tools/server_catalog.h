@@ -739,7 +739,9 @@ static bool cached_ctx(const std::string& key, AutoCtx& r) {
     double* mem[] = {&r.dev, &r.keep, &r.snap, &r.reserve, &r.weights, &r.mtp, &r.buffers, &r.context, &r.per_1k};
     for (size_t i = 0; i < 9 && i + 2 < c.size(); ++i) *mem[i] = atof(c[i + 2].c_str());
     // (a row whose own figures are not this plan's is computed again, never reused as is: its device size or the memory
-    //  kept free differ from now (the key holds both since m27; this check catches a row written otherwise))
+    //  kept free differ from now (the key holds both since m27; this check catches a row written otherwise). The probe
+    //  stores keep = Engine::driver_slack(), one figure a process; a margin of its own per GPU kind or per split would
+    //  have to go into the probe's mo.keep and into ctx_key's "|k" alike, or every --ctx auto there computes again)
     if (r.dev > 0 && (std::fabs(r.dev - (double)device_global_mem()) > 1048576.0 ||
                       std::fabs(r.keep - Engine::driver_slack()) > 1048576.0)) {
       r = AutoCtx();

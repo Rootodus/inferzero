@@ -193,6 +193,7 @@ ARC_HOST_KEEP_GB	memory and the memory plan	no	kind,userdoc	stays: a user option
 ARC_HOST_WEIGHTS_GB	memory and the memory plan	no	kind,test	registry row
 ARC_IGNORE_HANG	the failsafe	no	kind,userdoc	stays: the failsafe
 ARC_INK_CHUNK_AUTO	a model's own path: Inkling 2	yes	none	decide in item 7: an opt-in form, kept or deleted with its check
+ARC_INK_DOWN_TILE	a model's own path: Inkling 2	yes	docs	decide in item 7: an opt-in form, kept or deleted with its check
 ARC_INK_DUMP	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_INK_F32SG	a model's own path: Inkling 2	yes	docs	retire (after the pilot)
 ARC_INK_FUSE	a model's own path: Inkling 2	yes	test	stays hidden: test / log / profile
@@ -226,7 +227,9 @@ ARC_MOE_GEMM_PAD	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_GR_DN	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_GR_DN_S	the experts	yes	kind	catalog + tuner
 ARC_MOE_GR_GU	the experts	yes	sweep,kind	catalog + tuner
-ARC_MOE_GRF	the experts	yes	sweep,kind	catalog + tuner
+ARC_MOE_GRF	the experts	yes	sweep,kind	catalog + tuner (since 2026-12-01 also the down projection's prompt tiles, TM 8 / 16)
+ARC_MOE_GU_MC	the experts	yes	docs	decide in item 7: an opt-in form, kept or deleted with its check
+ARC_MOE_GU2	the experts	yes	docs	decide in item 7: an opt-in form, kept or deleted with its check
 ARC_MOE_RG_MAX	the experts	yes	docs	catalog + tuner
 ARC_MOE_RG_MIN	the experts	yes	kind,test	catalog + tuner
 ARC_MOE_RG_NY	the experts	yes	docs	catalog + tuner
