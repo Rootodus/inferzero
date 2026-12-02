@@ -7,7 +7,7 @@
   to the two separate kernels"): `add_rmsnorm` had no fixed sub-group size, so its sum ran in another order, and
   the fused kernel summed its second norm in its own order. Both now use 16 lanes and `rmsnorm_quant`'s order, and
   `tools/gemm_check` finds them equal. The fused kernel keeps the row in local memory instead of registers: no
-  register spills left on Alchemist (A770) and fewer on Xe-LPG. Gemma 4's logits move in the last bits; other
+  register spills left on any GPU family (there were some on Alchemist (A770) and Xe-LPG). Gemma 4's logits move in the last bits; other
   models are unchanged.
 
 ## 2026-12-02 (unreleased): checks from the GEMM inventory's table B

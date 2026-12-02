@@ -89,8 +89,11 @@ That property is what every speed change is held to:
     baseline (neither takes these kernels). Gemma 4's own logits move in the last bits (no Gemma 4 file on the
     laptop): its single-token passes now equal its prompt path's arithmetic.
   - Spills (`tools/kernel_isa.sh`, ocloc 26.40, scratch messages at ANQ_MAX 1 / 2): Alchemist 21 / 82 -> 0 / 0;
-    Xe-LPG 13 / 66 -> 17 / 17 (a few scalars, not the row); B-series and Panther Lake 0 -> 0. Local memory: 16 KB a
-    work-group per ANQ_MAX (32 KB for the 31B's 5,376).
+    Xe-LPG 13 / 66 -> 0 / 0; B-series and Panther Lake 0 -> 0. (The row in local memory with each lane's 16 values
+    made at once left 17 on Xe-LPG; made in two halves of 8, none.) Local memory: 16 KB a work-group per ANQ_MAX
+    (32 KB for the 31B's 5,376).
+  - Not measured yet: Gemma 4's logits and its generation speed (no Gemma 4 file on the laptop; the local memory may
+    change how many work-groups run at once).
 
 - **2026-12-02, Inkling 2's attention rows in the experts' output buffer** (`zero/engine_inkling.h` `alloc_inkling`:
   q, gate, the attention's output, k / v as projected and convolved, the relative weights as sub-buffers of

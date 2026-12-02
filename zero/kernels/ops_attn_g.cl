@@ -638,18 +638,20 @@ __kernel void add_norm_quant(__global float* x, __global const float* t, __globa
   ss = work_group_reduce_add(ss);
   const float r = rsqrt(ss / K + eps);
   for (int sb = sg; sb < K / 256; sb += nsg) {
-    const int base = sb * 256 + 16 * lane;
-    float xo[16], to[16], wo[16], v[16];
-    LOADF(xo, xr + base, 16)
-    LOADF(to, tr + base, 16)
-    LOADF(wo, w + base, 16)
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-      v[i] = (xo[i] + to[i] * r * wo[i]) * s;
-      row[base + i] = v[i];
+    for (int h = 0; h < 2; ++h) {  // (two halves of 8: fewer live registers)
+      const int base = sb * 256 + 16 * lane + 8 * h;
+      float xo[8], to[8], wo[8], v[8];
+      LOADF(xo, xr + base, 8)
+      LOADF(to, tr + base, 8)
+      LOADF(wo, w + base, 8)
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        v[i] = (xo[i] + to[i] * r * wo[i]) * s;
+        row[base + i] = v[i];
+      }
+      vstore8((float8)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]), 0, xr + base);
     }
-    vstore8((float8)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]), 0, xr + base);
-    vstore8((float8)(v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]), 0, xr + base + 8);
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   float s2 = 0.0f;
