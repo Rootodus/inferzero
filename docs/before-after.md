@@ -80,6 +80,18 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-02, Gemma 4's `add_norm_quant` bit-identical again** (`zero/kernels/ops_attn_g.cl`: `add_rmsnorm` with
+  16-lane sub-groups like `add_norm_quant`; `add_norm_quant` keeps the new row in local memory and sums the second
+  norm's squares in `rmsnorm_quant`'s order). Before: `gemm_check`'s row differed (the residual in 2-7 % of its bytes,
+  the next input in up to 0.8 %); with the sub-group size alone the residual was equal and the next input still
+  differed (55 of 12,800 bytes). After: equal in 10 of 10 cases over five seeds (2-6 rows of 2,560).
+  - Answers: `gemm_check --quick` on the 4B, seeds 1-5: 1,285-1,286 ok, 0 differ; golden on the 4B and the 35B =
+    baseline (neither takes these kernels). Gemma 4's own logits move in the last bits (no Gemma 4 file on the
+    laptop): its single-token passes now equal its prompt path's arithmetic.
+  - Spills (`tools/kernel_isa.sh`, ocloc 26.40, scratch messages at ANQ_MAX 1 / 2): Alchemist 21 / 82 -> 0 / 0;
+    Xe-LPG 13 / 66 -> 17 / 17 (a few scalars, not the row); B-series and Panther Lake 0 -> 0. Local memory: 16 KB a
+    work-group per ANQ_MAX (32 KB for the 31B's 5,376).
+
 - **2026-12-02, Inkling 2's attention rows in the experts' output buffer** (`zero/engine_inkling.h` `alloc_inkling`:
   q, gate, the attention's output, k / v as projected and convolved, the relative weights as sub-buffers of
   `moe_yb_`, `alloc_buffers`' buffer of `my_`; separate buffers where it is too small; `ARC_INK_ATTN_OWN=1` as

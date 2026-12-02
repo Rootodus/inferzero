@@ -615,62 +615,60 @@ __kernel void attn_fa_gh(__global const float* qf, __global const KC_T* kc, __gl
 #undef FA_QB
 #endif  // FA_GH
 // Single-token rows: x[m] = (x[m] + rmsnorm(t[m]) * w) * s (as add_rmsnorm), then the next GEMV input from the new
-// x[m]: rmsnorm(x[m]) * w2 (or x[m] itself with w2_norm = 0) quantized like rmsnorm_quant. The new values stay in
-// registers for the second step (sub-group j, lane l: elements 256 (j + 16 i) + 16 l .. +15; K <= 16384): reading
-// them back from x could return the pre-update values from L1. grid (256, M_valid), local (256, 1).
-#ifndef ANQ_MAX  // (superblocks per sub-group: the engine passes ceil(K / 256 / 16))
-#define ANQ_MAX 4
+// x[m]: rmsnorm(x[m]) * w2 (or x[m] itself with w2_norm = 0) quantized like rmsnorm_quant. The new row stays in local
+// memory for the second step (sub-group j, lane l writes elements 256 (j + 16 i) + 16 l .. +15; K <= 256 * 16 *
+// ANQ_MAX): reading it back from x could return the pre-update values from L1. The second norm's squares are summed
+// in rmsnorm_quant's order (item l over elements l, l + 256, ... ascending), so the residual and the next input are
+// bit-identical to add_rmsnorm + rmsnorm_quant: a sum over each lane's own 16 values differed in the last bits, and
+// the row in local memory instead of registers spills less on Xe-LPG and Alchemist (audit 2026-12-02).
+// grid (256, M_valid), local (256, 1).
+#ifndef ANQ_MAX  // (superblocks per sub-group: the engine passes ceil(K / 256 / 16); 16 KB of local memory each)
+#define ANQ_MAX 1
 #endif
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void add_norm_quant(__global float* x, __global const float* t, __global const float* w, int K, float eps,
                              float s, __global const float* w2, int w2_norm, int M, __global char* aq,
                              __global float* asc, __global ushort* absum, int act32) {
   const int m = get_group_id(1), lane = get_sub_group_local_id(), sg = get_sub_group_id(), nsg = get_num_sub_groups();
+  __local float row[ANQ_MAX * (256 / SG) * 256];
   __global const float* tr = t + (size_t)m * K;
   __global float* xr = x + (size_t)m * K;
   float ss = 0.0f;
   for (int i = get_local_id(0); i < K; i += get_local_size(0)) ss += tr[i] * tr[i];
   ss = work_group_reduce_add(ss);
   const float r = rsqrt(ss / K + eps);
-  float xv[ANQ_MAX][16], s2 = 0.0f;
+  for (int sb = sg; sb < K / 256; sb += nsg) {
+    const int base = sb * 256 + 16 * lane;
+    float xo[16], to[16], wo[16], v[16];
+    LOADF(xo, xr + base, 16)
+    LOADF(to, tr + base, 16)
+    LOADF(wo, w + base, 16)
 #pragma unroll
-  for (int j = 0; j < ANQ_MAX; ++j) {
-    const int sb = sg + j * nsg;
-    if (sb < K / 256) {
-      const int base = sb * 256 + 16 * lane;
-      float xo[16], to[16], wo[16];
-      LOADF(xo, xr + base, 16)
-      LOADF(to, tr + base, 16)
-      LOADF(wo, w + base, 16)
-#pragma unroll
-      for (int i = 0; i < 16; ++i) {
-        const float v = (xo[i] + to[i] * r * wo[i]) * s;
-        xv[j][i] = v;
-        s2 += v * v;
-      }
-      vstore8((float8)(xv[j][0], xv[j][1], xv[j][2], xv[j][3], xv[j][4], xv[j][5], xv[j][6], xv[j][7]), 0, xr + base);
-      vstore8((float8)(xv[j][8], xv[j][9], xv[j][10], xv[j][11], xv[j][12], xv[j][13], xv[j][14], xv[j][15]), 0,
-              xr + base + 8);
+    for (int i = 0; i < 16; ++i) {
+      v[i] = (xo[i] + to[i] * r * wo[i]) * s;
+      row[base + i] = v[i];
     }
+    vstore8((float8)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]), 0, xr + base);
+    vstore8((float8)(v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]), 0, xr + base + 8);
   }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float s2 = 0.0f;
+  for (int i = get_local_id(0); i < K; i += get_local_size(0)) s2 += row[i] * row[i];
   s2 = work_group_reduce_add(s2);
   const float r2 = w2_norm ? rsqrt(s2 / K + eps) : 1.0f;
+  for (int sb = sg; sb < K / 256; sb += nsg) {
+    const int base = sb * 256 + 16 * lane;
+    float v[16], w2v[16];
+    if (w2_norm) { LOADF(w2v, w2 + base, 16) }
 #pragma unroll
-  for (int j = 0; j < ANQ_MAX; ++j) {
-    const int sb = sg + j * nsg;
-    if (sb < K / 256) {
-      const int base = sb * 256 + 16 * lane;
-      float v[16], w2v[16];
-      if (w2_norm) { LOADF(w2v, w2 + base, 16) }
-#pragma unroll
-      for (int i = 0; i < 16; ++i) v[i] = w2_norm ? xv[j][i] * r2 * w2v[i] : xv[j][i];
-      quant_store16(v, sb, m, M, K, aq, asc, absum, act32);
-    }
+    for (int i = 0; i < 16; ++i) v[i] = w2_norm ? row[base + i] * r2 * w2v[i] : row[base + i];
+    quant_store16(v, sb, m, M, K, aq, asc, absum, act32);
   }
 }
 
 // x[m] = (x[m] + rmsnorm(t[m]) * w) * s: Gemma's post-attention / post-FFN norm, residual add and layer output
 // scale. grid (256, M_valid), local (256, 1).
+__attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void add_rmsnorm(__global float* x, __global const float* t, __global const float* w, int K, float eps,
                           float s) {
   const int m = get_group_id(1), l = get_local_id(0);

@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-02 (unreleased): Gemma 4's fused norm kernel equal to the separate ones again
+
+- **Gemma 4's single-token passes compute the residual and the next input exactly as its prompt path does.** The
+  fused `add_norm_quant` had drifted from `add_rmsnorm` + `rmsnorm_quant` in the last bits (its claim was "identical
+  to the two separate kernels"): `add_rmsnorm` had no fixed sub-group size, so its sum ran in another order, and
+  the fused kernel summed its second norm in its own order. Both now use 16 lanes and `rmsnorm_quant`'s order, and
+  `tools/gemm_check` finds them equal. The fused kernel keeps the row in local memory instead of registers: no
+  register spills left on Alchemist (A770) and fewer on Xe-LPG. Gemma 4's logits move in the last bits; other
+  models are unchanged.
+
 ## 2026-12-02 (unreleased): checks from the GEMM inventory's table B
 
 - **Five failsafes and fixes from the GEMM inventory's audit (table B).** The XMX result cache is kept apart for the
