@@ -5,8 +5,10 @@
 - **Gemma 4's single-token passes compute the residual and the next input exactly as its prompt path does.** The
   fused `add_norm_quant` had drifted from `add_rmsnorm` + `rmsnorm_quant` in the last bits (its claim was "identical
   to the two separate kernels"): `add_rmsnorm` had no fixed sub-group size, so its sum ran in another order, and
-  the fused kernel summed its second norm in its own order. Both now use 16 lanes and `rmsnorm_quant`'s order, and
-  `tools/gemm_check` finds them equal. The fused kernel keeps the row in local memory instead of registers: no
+  the fused kernel summed its second norm in its own order. The first norm's sum now runs in one fixed order in both
+  kernels, whatever SIMD width the compiler picks, and the second in `rmsnorm_quant`'s; `tools/gemm_check` finds
+  them equal. (A first try forced 16 lanes on `add_rmsnorm`; on an A770 that tripled Gemma 4 26B's prompt KL, 0.022
+  -> 0.073, so it was dropped. `gemm_check` now also checks `add_rmsnorm` against the CPU.) The fused kernel keeps the row in local memory instead of registers: no
   register spills left on any GPU family (there were some on Alchemist (A770) and Xe-LPG). Gemma 4's logits move in the last bits; other
   models are unchanged.
 

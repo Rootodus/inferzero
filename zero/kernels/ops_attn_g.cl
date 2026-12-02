@@ -625,17 +625,32 @@ __kernel void attn_fa_gh(__global const float* qf, __global const KC_T* kc, __gl
 #ifndef ANQ_MAX  // (superblocks per sub-group: the engine passes ceil(K / 256 / 16); 16 KB of local memory each)
 #define ANQ_MAX 1
 #endif
+// The first norm's sum of add_norm_quant and add_rmsnorm: each of the 256 work-items' partial sums into local memory,
+// then halved in a fixed tree, so the order does not depend on the SIMD width the compiler picks. add_rmsnorm takes no
+// sub-group size of its own (16 lanes forced on it moved Gemma 4 26B's prompt KL on the A770 0.022 -> 0.073, #125)
+// and still gives add_norm_quant's r bit for bit. Local size 256; red is read once, after the last barrier.
+inline float anq_sum256(float v, __local float* red) {
+  const int l = get_local_id(0);
+  red[l] = v;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int h = 128; h > 0; h >>= 1) {
+    if (l < h) red[l] += red[l + h];
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  return red[0];
+}
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void add_norm_quant(__global float* x, __global const float* t, __global const float* w, int K, float eps,
                              float s, __global const float* w2, int w2_norm, int M, __global char* aq,
                              __global float* asc, __global ushort* absum, int act32) {
   const int m = get_group_id(1), lane = get_sub_group_local_id(), sg = get_sub_group_id(), nsg = get_num_sub_groups();
   __local float row[ANQ_MAX * (256 / SG) * 256];
+  __local float red[256];
   __global const float* tr = t + (size_t)m * K;
   __global float* xr = x + (size_t)m * K;
   float ss = 0.0f;
   for (int i = get_local_id(0); i < K; i += get_local_size(0)) ss += tr[i] * tr[i];
-  ss = work_group_reduce_add(ss);
+  ss = anq_sum256(ss, red);
   const float r = rsqrt(ss / K + eps);
   for (int sb = sg; sb < K / 256; sb += nsg) {
 #pragma unroll
@@ -670,15 +685,15 @@ __kernel void add_norm_quant(__global float* x, __global const float* t, __globa
 
 // x[m] = (x[m] + rmsnorm(t[m]) * w) * s: Gemma's post-attention / post-FFN norm, residual add and layer output
 // scale. grid (256, M_valid), local (256, 1).
-__attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void add_rmsnorm(__global float* x, __global const float* t, __global const float* w, int K, float eps,
                           float s) {
   const int m = get_group_id(1), l = get_local_id(0);
+  __local float red[256];
   __global const float* tr = t + (size_t)m * K;
   __global float* xr = x + (size_t)m * K;
   float ss = 0.0f;
   for (int i = l; i < K; i += get_local_size(0)) ss += tr[i] * tr[i];
-  ss = work_group_reduce_add(ss);
+  ss = anq_sum256(ss, red);
   const float r = rsqrt(ss / K + eps);
   for (int i = l; i < K; i += get_local_size(0)) xr[i] = (xr[i] + tr[i] * r * w[i]) * s;
 }

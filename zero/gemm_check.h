@@ -1165,5 +1165,43 @@
       }
       rows.push_back(r);
     }
+    // 6. add_rmsnorm alone against the CPU in double precision: whether a GPU's build of it computes the norm right,
+    //    apart from the order of its sum (#125: 16 lanes forced on it moved Gemma 4's prompt KL on an A770). The
+    //    largest difference over the range of x_; FAIL above 1e-5 (an f32 sum of a few thousand squares: ~1e-7)
+    for (int i = 0; i < reps && hp.n_embd % 256 == 0 && hp.n_embd > 0; ++i) {
+      const int E = hp.n_embd, T = 1 + (int)gc_below(16);
+      GcRow r = row("add + norm (add_rmsnorm) against the CPU", 0, E, E, T);
+      try {
+        const std::vector<float> xv = gc_randf((size_t)T * E, -2, 2), bv = gc_randf((size_t)T * E, -2, 2),
+                                 w1 = gc_randf(E, 0.5f, 1.5f);
+        GcBuf nw1(this, w1.size() * 4, w1.data());
+        const float s = 0.5f + gc_uniform();
+        CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, xv.size() * 4, xv.data(), 0, nullptr, nullptr));
+        CL_CHECK(clEnqueueWriteBuffer(cl_.queue, big_, CL_TRUE, 0, bv.size() * 4, bv.data(), 0, nullptr, nullptr));
+        add_rmsnorm(nw1.m, T, s);
+        const std::vector<float> got = gc_read<float>(x_, (size_t)T * E);
+        double em = 0, rm = 0;
+        for (int m = 0; m < T; ++m) {
+          double ss = 0;
+          for (int k = 0; k < E; ++k) ss += (double)bv[(size_t)m * E + k] * bv[(size_t)m * E + k];
+          const double rr = 1.0 / std::sqrt(ss / E + (double)hp.eps);
+          for (int k = 0; k < E; ++k) {
+            const size_t at = (size_t)m * E + k;
+            const double want = ((double)xv[at] + (double)bv[at] * rr * w1[k]) * s;
+            em = std::max(em, std::isfinite(got[at]) ? std::fabs((double)got[at] - want) : INFINITY);
+            rm = std::max(rm, std::fabs(want));
+          }
+        }
+        r.err = rm > 0 ? em / rm : em;
+        r.ref = "CPU, double";
+        r.status = r.err <= 1e-5 ? "ok" : "FAIL";
+        char nb[64];
+        snprintf(nb, sizeof nb, "largest difference %.2e of the range", r.err);
+        r.note = nb;
+      } catch (const std::exception& e) {
+        r.status = "ERROR", r.note = e.what();
+      }
+      rows.push_back(r);
+    }
   }
  public:

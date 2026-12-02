@@ -502,8 +502,10 @@ predicating the loads gave 905 -> 843 ms, bit-identical. Check bit identity afte
   sizes and runs each twice, so such a drift shows. Same trap as section 12's fma: `-cl-mad-enable` across a fused
   boundary. Here it was two others (fixed 2026-12-02): the unfused kernel had no fixed sub-group size, so
   `work_group_reduce_add` summed in another order, and the fused kernel summed its second norm over each lane's own
-  values, not in the unfused kernel's order. A fused kernel matches only with the same sub-group size and the same
-  summation order for every reduction.
+  values, not in the unfused kernel's order. A fused kernel matches only with the same summation order for every
+  reduction. Forcing the unfused kernel's sub-group size to match is not a safe way to get it: 16 lanes forced on
+  `add_rmsnorm` tripled Gemma 4's prompt KL on an A770 (#125). A reduction in an explicit order (partial sums halved in
+  local memory) matches at any SIMD width.
 - **H8's rotation costs more where a row's mean over K is large:** one scale a row must cover the coefficient the mean
   goes into. Real rows are centred, except the DeltaNet output projections (`ssm_out`, ~3x the others), the first
   place to check if H8's KL moves.

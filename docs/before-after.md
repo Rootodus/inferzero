@@ -80,8 +80,9 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
-- **2026-12-02, Gemma 4's `add_norm_quant` bit-identical again** (`zero/kernels/ops_attn_g.cl`: `add_rmsnorm` with
-  16-lane sub-groups like `add_norm_quant`; `add_norm_quant` keeps the new row in local memory and sums the second
+- **2026-12-02, Gemma 4's `add_norm_quant` bit-identical again** (`zero/kernels/ops_attn_g.cl`: the first norm's sum
+  of both kernels in one fixed order, `anq_sum256` (first 16 lanes forced on `add_rmsnorm`: see the owners' KL
+  below); `add_norm_quant` keeps the new row in local memory and sums the second
   norm's squares in `rmsnorm_quant`'s order). Before: `gemm_check`'s row differed (the residual in 2-7 % of its bytes,
   the next input in up to 0.8 %); with the sub-group size alone the residual was equal and the next input still
   differed (55 of 12,800 bytes). After: equal in 10 of 10 cases over five seeds (2-6 rows of 2,560).
@@ -94,6 +95,18 @@ That property is what every speed change is held to:
     (32 KB for the 31B's 5,376).
   - Not measured yet: Gemma 4's logits and its generation speed (no Gemma 4 file on the laptop; the local memory may
     change how many work-groups run at once).
+  - **The owners' KL** (480 positions against f32, Gemma 4 26B IQ4_XS): duracell's A770 on Linux 26.40 (#125), prompt
+    mean / max / same top 0.02198 / 1.245 / 97.2 % on main, 0.07259 / 4.345 / 93.2 % with the 16 lanes forced on
+    `add_rmsnorm`, as main without them; decode 0.02620 / 1.821 -> 0.02366 / 1.095. catduckgnaf's B50 (#117): prompt
+    0.02476 -> 0.02784. So `add_rmsnorm` takes no sub-group size: its sum, and `add_norm_quant`'s first, run as each of
+    the 256 work-items' partial sums halved in a fixed tree in local memory (`anq_sum256`), the same order at any SIMD
+    width (ocloc 26.40: without the attribute `add_rmsnorm` builds at 32 lanes on dg2-g10, at 16 with it).
+    - Laptop: `gemm_check --quick` on the 4B, seeds 1-5: 1,287-1,288 ok, 0 differ, exit 0; `add_norm_quant` equal to the
+      chain in 10 of 10 cases; the new row, `add_rmsnorm` against the CPU in double, 8.7e-08 to 1.2e-07 of the range
+      (FAIL above 1e-5). Golden 4B / 27B / 35B / Inkling = baseline.
+    - Why 16 forced lanes moved the A770's KL so far is not settled: the laptop cannot reproduce it. The new
+      `gemm_check` row on the A770 tells a wrong norm from a summation order. To be rerun by the owners: the KL with
+      this form.
 
 - **2026-12-02, Inkling 2's attention rows in the experts' output buffer** (`zero/engine_inkling.h` `alloc_inkling`:
   q, gate, the attention's output, k / v as projected and convolved, the relative weights as sub-buffers of
