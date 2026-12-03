@@ -80,6 +80,83 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-03, step 5 of the step-waits design: the server's logits compacted on the GPU for its sampler**
+  (`zero/kernels/ops.cl` `lg_max` / `lg_hist` / `lg_compact`, `zero/engine_compact.h`, `tools/sampler.h`
+  `sample_sparse`, `tools/server_chat.h`; `ARC_LOGITS_FULL=1` reads every row whole; runz `--sample-check`; runz's
+  `--bench-pp` generation by the GPU's argmax).
+  - The 40 T window measured (`--sample-check`, logits within 24 / 40 nats of the row's maximum, of 248,320):
+    - the 4B: median 202,438 / 248,320, p90 244,287 / 248,320;
+    - the 27B: 210,308 / all, p90 247,063 / all;
+    - Flash Next: 211,122 / all, p90 245,071 / all.
+
+    So the cut comes from top-k (a histogram of quarter-nat buckets), and the host proves each draw exact (rule A:
+    the 40 T window above the cut; rule B: the top k + 1 values distinct) or reads the whole row.
+  - Answers:
+    - the 12 golden hashes = the baselines; Flash Next with a cold small cache = the baselines;
+    - `--sample-check`: the GPU's compaction equals the CPU's bit for bit on every row (six compactions a row, NaN
+      rows, the penalty mask), and 72 sampler settings (T 0 / 0.6 / 1, top-k 20 / none / 0, four penalty and bias
+      sets, two seeds) draw the same tokens as from the full row; after the review, 90 settings (a fifth set:
+      `repeat_penalty` 1.1 alone, `repeat_last_n` 64):
+
+      | run | rows | draws | from the compacted row | differ |
+      |---|---|---|---|---|
+      | the 4B `--mtp` | 93 | 6,696 | 5,208 | 0 |
+      | the 27B `--mtp` | 42 | 3,024 | 2,336 | 0 |
+      | Flash Next `--dflash` | 25 | 1,800 | 1,400 | 0 |
+      | the 4B `--mtp`, 90 settings (after the review) | 93 | 8,370 | 6,510 | 0 |
+
+      The 1,860 full-row draws are all T 1 with top-k 0 ("a NaN or more candidates than read", the reason now printed).
+    - The review's fixes (2026-12-03): with a penalty or a draft chain, the tokens gathered are the union of every
+      row's window (the generated tokens' last n and the drafts), `repeat_penalty` alone included; `forward()`,
+      `verify()` and `dsp_verify()` clear the deferred flag first, so a call that does not compact cannot leave the
+      last one's set; a deferred call returns an empty row (`host_rows`), never the stale host buffer;
+      `tests/test_sampler` adds the masked-R case (R the maximum over untouched tokens, touched tokens above the cut
+      among the candidates): ALL OK, 1,310 / 1,265 drawn from the compacted row, 0 differ. After the fixes: the 12
+      golden hashes = the baselines again, and the server (the 4B `--mtp`, nine requests, a `repeat_penalty`-only one
+      added) the same text full and compacted, every step sparse but `top_k: 0` at T 1 (95 / 95 on the repeat-only one);
+
+    - `tests/test_sampler` (CPU compactions at six cuts, 2,400 cases with and without penalties): every sparse draw
+      equals the full one; dropping the tie check makes it fail (599 differ);
+    - the server, eight seeded requests (greedy, penalties, top-k / top-p / min-p, a logit bias, no thinking, tools
+      with `tool_choice: none`), `ARC_LOGITS_FULL=1` against the default: the same text on the 4B, the 4B `--mtp` and
+      the 27B `--mtp`. Every step was sparse except client `top_k: 0` at T 1, which has no top-k and reads the whole
+      row ("a NaN or more candidates than read").
+  - Speed:
+    - the server, the 4B, ms a token, whole rows -> compacted: plain ~54 -> ~54; with penalties 56.5 -> 54.5; no
+      thinking 59.7 -> 54.3; tools 63.8 -> 54.5;
+    - `ARC_LAUNCH_STATS=1 runz --bench-pp 512 --n 128 --prof-gen`: host waits 1.0 a token on main and the branch;
+      tg within the laptop's drift (the 4B 20.59 / 20.62 main, 20.72 / 19.31 branch; the 27B 4.97 / 4.45 main, 4.73 /
+      4.37 branch, as the laptop warmed); `ARC_LOGITS_FULL=1` 17.73 (4B) and 4.66 (27B);
+    - the B-series to measure after the merge.
+  - Memory: VRAM ~128 KB a compacted row (at most 16,384 candidates read; more reads the row) plus a 256-bucket
+    histogram, the mask and the extra tokens, allocated at the first compaction. Host none beyond the read rows.
+  - Kernels: explicit local size 256; no private memory and no spills on the laptop (`ARC_ZE_KPROPS=1`); no scratch
+    messages with the users' ocloc 26.40 (`tools/kernel_isa.sh`) on mtl-h, dg2-g10 and bmg.
+  - **The review's second round (2026-12-03): the greedy token from the output head's own launch** (way 7 of the
+    design: `zero/kernels/decode.cl` `-DHEAD_AMAX` in `gemv` / `gemv_v`, `zero/engine_compact.h` `head_argmax`).
+    runz's `--bench-pp` read its greedy token through `lg_max`, a launch of its own. Now each sub-group of the
+    one-token head folds its rows into a 64-bit key (the value's bits ordered as floats, a NaN on top, -0 as +0, the
+    row inverted below them) and `atom_max`es it into one of two 8-byte slots, zeroing the other. The host reads 8 bytes.
+    - Not with the fused two-pass head (Q2F: Flash Next), a split-K head or a split model: those read as before.
+    - Needs `cl_khr_int64_base_atomics` and `cl_khr_int64_extended_atomics` from the device at run time (else
+      `lg_max`, one line).
+    - A self-check at first use compares the row with `max_element`, then seven synthetic rows (all -inf; negative
+      ties in different work-groups; +0 before -0 and the reverse; -inf around one finite value; all equal; positive
+      ties 1,024 apart). A mismatch turns it off for the run, with a warning. `--sample-check` prints both.
+    - Answers:
+      - the 12 golden hashes = the baselines;
+      - `--sample-check --n 24`: the head's token equal to `max_element` on 24 of 24 rows on the 4B (plain and
+        `--mtp`), the 27B and Inkling 2; Flash Next 24 rows without it (Q2F); the synthetic rows equal;
+      - replay forced on the iGPU (`ARC_REPLAY=1 ARC_REPLAY_FORCE=1`): the 4B, the 4B `--mtp` and the 27B `--mtp`
+        24 of 24 each, 22 steps replayed and 0 fallen back each. The slot is a plain argument that replay compares and
+        updates.
+    - Launches a token (test_launch_budget): the 4B / 9B 426, the 27B 837, the 35B 632, each equal to its row.
+    - Speed, runz `--bench-pp 512 --n 128`, tg tok/s, three runs each, before -> after (the laptop slows as it warms):
+      the 4B 20.08 / 19.11 / 18.08 -> 19.64 / 19.47 / 19.80; the 27B 5.18 / 4.73 / 4.56 -> 5.13 / 4.85 / 4.67.
+      Neutral on the iGPU, where a launch is cheap. The B-series to measure.
+    - Memory: 16 bytes of VRAM. Kernels: no scratch with ocloc 26.40 on tgllp, mtl-h, dg2-g10 and bmg (`gemv` /
+      `gemv_v` +40-64 instructions; `amax_probe`).
+
 - **2026-12-03, the prompt chunk's launch count measured alone, and the MoE combine's zeroing folded into it**
   (`zero/runz.cpp` `--bench-pp --prof`; `zero/kernels/moe.cl` `moe_combine`'s `z`, `zero/engine_moe.h`).
   - The measurement: `--bench-pp 512 --n 1 --prof` left the profile on after the prompt, so its table counted the

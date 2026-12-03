@@ -61,6 +61,146 @@ class Sampler {
       c.reserve(V);
       for (int i = 0; i < V; ++i) c.push_back({logits[i], i});
     }
+    return draw(c, k);
+  }
+  // The tokens whose logits adjusted() may change (the logit bias, the penalties' recent tokens), ascending and
+  // unique: sample_sparse() needs their raw logits whatever their value.
+  std::vector<int> touched(const std::vector<int>& recent, int V) const {
+    std::vector<int> t;
+    for (const auto& [tok, b] : p_.logit_bias)
+      if (tok >= 0 && tok < V) t.push_back(tok);
+    const bool fp = p_.frequency_penalty != 0.0f, pp = p_.presence_penalty != 0.0f;
+    if (fp || pp) {
+      for (int tok : recent)
+        if (tok >= 0 && tok < V) t.push_back(tok);
+    } else if (rp_on()) {
+      const size_t n = p_.repeat_last_n < 0 ? recent.size() : std::min(recent.size(), (size_t)p_.repeat_last_n);
+      for (size_t i = recent.size() - n; i < recent.size(); ++i)
+        if (recent[i] >= 0 && recent[i] < V) t.push_back(recent[i]);
+    }
+    std::sort(t.begin(), t.end());
+    t.erase(std::unique(t.begin(), t.end()), t.end());
+    return t;
+  }
+  // One row of logits in the GPU's compacted form (docs/design-step-waits.md step 5): every token whose raw logit is
+  // >= cut, ascending, and the raw logits of the touched() tokens. complete false: the GPU saw a NaN or more
+  // candidates than were read, so only the full row can be sampled.
+  struct SparseRow {
+    int V = 0;
+    float cut = 0.0f;
+    bool complete = false;
+    std::vector<std::pair<int, float>> cand;   // (token, raw logit), token ascending, raw >= cut
+    std::vector<std::pair<int, float>> extra;  // (token, raw logit), token ascending: the touched() tokens
+    // the caller's own change of a logit before sampling (the server's tool_choice none), as on the full row
+    void set(int t, float v) {
+      bool found = false;
+      for (auto* l : {&cand, &extra}) {
+        auto it = std::lower_bound(l->begin(), l->end(), t, [](const std::pair<int, float>& a, int b) { return a.first < b; });
+        if (it != l->end() && it->first == t) { it->second = v; found = true; }
+      }
+      // (a token in neither has a raw logit below cut; a value below cut keeps it out, a higher one would need it in)
+      if (!found && !(v < cut)) complete = false;
+    }
+  };
+  // sample() from a compacted row: true and the token in `out` when the row holds every token sample() would look
+  // at, the same token and the same random draws; false (nothing drawn) when the full row is needed. The candidates
+  // are those of sample(): every token whose adjusted logit is >= best - 40 T, in token order, so its partial_sort
+  // gets the same input. Proven complete when that threshold is >= the GPU's cut (every token outside the row has a
+  // raw logit below it, and is not touched, so its adjusted logit is its raw one).
+  bool sample_sparse(const SparseRow& s, const std::vector<int>& recent, int& out) {
+    if (!s.complete || s.V <= 0) return why("a NaN or more candidates than read");
+    const std::vector<int> tch = touched(recent, s.V);
+    // the touched tokens' adjusted logits, by the operations of adjusted() in its order
+    sp_t_.clear();
+    {
+      const bool fp = p_.frequency_penalty != 0.0f, rp = rp_on(), pp = p_.presence_penalty != 0.0f;
+      std::unordered_map<int, int> cnt;
+      std::unordered_set<int> last, seen;
+      if (fp)
+        for (int t : recent) ++cnt[t];
+      if (rp) {
+        const size_t n = p_.repeat_last_n < 0 ? recent.size() : std::min(recent.size(), (size_t)p_.repeat_last_n);
+        last.insert(recent.end() - n, recent.end());
+      }
+      if (pp) seen.insert(recent.begin(), recent.end());
+      size_t e = 0;
+      for (int t : tch) {
+        while (e < s.extra.size() && s.extra[e].first < t) ++e;
+        if (e == s.extra.size() || s.extra[e].first != t) return why("a touched token not gathered");
+        float v = s.extra[e].second;
+        for (const auto& [bt, b] : p_.logit_bias)
+          if (bt == t && b > -100.0f) v += b;
+        if (fp) {
+          auto it = cnt.find(t);
+          if (it != cnt.end()) v -= p_.frequency_penalty * (float)it->second;
+        }
+        if (rp && last.count(t)) v = v > 0.0f ? v / p_.repeat_penalty : v * p_.repeat_penalty;
+        if (pp && seen.count(t) && !(pp_exempt_ && (size_t)t < pp_exempt_->size() && (*pp_exempt_)[(size_t)t]))
+          v -= p_.presence_penalty;
+        for (const auto& [bt, b] : p_.logit_bias)
+          if (bt == t && b <= -100.0f) v = kBanned;
+        sp_t_.push_back({t, v});
+      }
+    }
+    // every token that may reach the threshold, in token order: the untouched candidates and the touched tokens
+    sp_m_.clear();
+    size_t j = 0;
+    for (const auto& [t, v] : s.cand) {
+      while (j < sp_t_.size() && sp_t_[j].first < t) sp_m_.push_back(sp_t_[j++]);
+      if (j < sp_t_.size() && sp_t_[j].first == t) continue;  // (touched: its adjusted logit comes in its turn)
+      sp_m_.push_back({t, v});
+    }
+    while (j < sp_t_.size()) sp_m_.push_back(sp_t_[j++]);
+    if (sp_m_.empty()) return why("an empty row");
+    size_t at = 0;  // (the first maximum, as max_element)
+    for (size_t i = 1; i < sp_m_.size(); ++i)
+      if (sp_m_[at].second < sp_m_[i].second) at = i;
+    const float best = sp_m_[at].second;
+    if (p_.temperature <= 0.0f) {
+      if (!(best >= s.cut)) return why("the best below the cut");
+      out = sp_m_[at].first;
+      return true;
+    }
+    const float thr = best - 40.0f * p_.temperature;
+    std::vector<std::pair<float, int>> c;
+    if (thr >= s.cut) {
+      for (const auto& [t, v] : sp_m_)
+        if (v >= thr) c.push_back({v, t});
+      const int k = p_.top_k > 0 ? std::min<int>(p_.top_k, s.V) : p_.top_k < 0 ? (int)c.size() : 256;
+      if ((int)c.size() >= k) {
+        out = draw(c, k);
+        return true;
+      }
+      // (sample() sorts the whole vocabulary there: the rule below may still hold)
+    }
+    // A cut above the threshold (a smaller delta): with a top k, the draw sees only the k most likely tokens, sorted.
+    // When the row holds at least k tokens at or above the cut and the k + 1 most likely of them (k when no more are
+    // at or above it) are all different, those k are the vocabulary's k most likely in the one order partial_sort
+    // can give them, whatever else its input holds: the same draw. Equal logits there: their order depends on the
+    // input, so the full row.
+    if (p_.top_k < 0) return why("no top k: the 40 T window past the cut");
+    const int k = p_.top_k > 0 ? std::min<int>(p_.top_k, s.V) : 256;
+    c.clear();
+    for (const auto& [t, v] : sp_m_)
+      if (v >= s.cut) c.push_back({v, t});
+    if ((int)c.size() < k) return why("fewer than top k at the cut");
+    const size_t m = std::min(c.size(), (size_t)k + 1);
+    std::partial_sort(c.begin(), c.begin() + m, c.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    for (size_t i = 1; i < m; ++i)
+      if (!(c[i - 1].first > c[i].first)) return why("equal logits in the top k");
+    c.resize(k);
+    out = draw(c, k);
+    return true;
+  }
+  float temperature() const { return p_.temperature; }
+  // a penalty may change some recent token's logit (touched() then names recent tokens, not the bias's alone)
+  bool penalizes() const { return p_.frequency_penalty != 0.0f || p_.presence_penalty != 0.0f || rp_on(); }
+  const char* sparse_why() const { return sp_why_; }  // (why the last sample_sparse() needed the full row)
+
+ private:
+  bool rp_on() const { return p_.repeat_penalty != 1.0f && p_.repeat_penalty > 0.0f && p_.repeat_last_n != 0; }
+  // sample()'s draw from its candidates `c` (at least k): the top k by partial_sort, top_p / min_p, one random draw
+  int draw(std::vector<std::pair<float, int>>& c, int k) {
     std::partial_sort(c.begin(), c.begin() + k, c.end(), [](auto& a, auto& b) { return a.first > b.first; });
     if (bans_)  // (banned tokens are in the top k only when few others are: never drawn)
       while (k > 1 && c[k - 1].first <= kBanned) --k;
@@ -87,6 +227,8 @@ class Sampler {
     }
     return c[n - 1].second;
   }
+
+ public:
   // A token the predicate allows (constrained output), drawn like sample() from the allowed ones: candidates are
   // tested from the most likely down until top_k (1 when greedy) are found. -1 when no token is allowed. Banned
   // tokens are never tested.
@@ -217,6 +359,12 @@ class Sampler {
   bool bans_ = false;
   const std::vector<uint8_t>* pp_exempt_ = nullptr;  // (set_presence_penalty)
   std::vector<float> adj_;
+  std::vector<std::pair<int, float>> sp_t_, sp_m_;  // sample_sparse: the touched tokens adjusted; the merged row
+  const char* sp_why_ = "";
+  bool why(const char* w) {
+    sp_why_ = w;
+    return false;
+  }
   std::vector<int> heap_, idx_;               // sample_allowed: the most likely tokens; the rest, when needed
   std::vector<std::pair<int, int>> out_;      // (position, token) of each top the heap replaced
 };

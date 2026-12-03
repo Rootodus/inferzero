@@ -748,6 +748,7 @@
 
   // the target's pass over [tok, drafts...] (as verify): the conv states kept and their inputs saved (spec_)
   const std::vector<float>& dsp_verify(int tok, const std::vector<int>& drafts) {
+    deferred_ = false;
     const int T = 1 + (int)drafts.size();
     // (spec_logits_host_ holds 1 + max_drafts() rows, as verify() checks; and the block's B rows bound the saves)
     if (drafts.empty() || (int)drafts.size() > max_drafts() || T > dsp_B_)
@@ -763,11 +764,12 @@
     spec_ = false;
     pos += T;
     head_rows(0, T, out_norm_, nullptr);
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)hp.n_vocab * T * 4, spec_logits_host_.data(), 0,
-                                 nullptr, nullptr));
+    if (!skip_logits_read())  // (engine_compact.h)
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)hp.n_vocab * T * 4, spec_logits_host_.data(), 0,
+                                   nullptr, nullptr));
     if (pos > written_hi_) written_hi_ = pos;
     collect_profile();
-    return spec_logits_host_;
+    return host_rows(spec_logits_host_);
   }
   // the first `accepted` drafts were right: the conv states moved on by accepted + 1 rows, the position back, the
   // accepted rows into the drafter's context

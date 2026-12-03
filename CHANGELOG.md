@@ -70,6 +70,19 @@
   wrote and reads them back only after something else may have changed them (a reset, a prompt, a cancelled reply, a
   switch of conversation): 1 host wait a token fewer, bit for bit the same, drafts' rollbacks included.
   `ARC_PLE_CHECK=1` (a test switch) reads and compares them every token.
+- **The server reads only the logits its sampler can use.** Each step, the GPU keeps only the tokens the sampler
+  could pick (top-k, greedy, logit bias and penalties included), and the host reads those instead of all 248K logits.
+  The host proves the draw is the same as from the whole row, or else reads the whole row. The answers are the same
+  text with every sampler setting checked (90 of them, `repeat_penalty` alone among them), drafts (`--mtp`,
+  `--dflash`) included. On the laptop, a 4B token with
+  penalties or tools takes 54.5 ms instead of 56.5-64 ms; without them, speed is unchanged.
+  - The whole row is still read for logprobs, tool / JSON constraints, several slots and split models.
+  - runz's `--bench-pp` takes its greedy token from the output head's own launch, without a launch of its own: the
+    host reads 8 bytes. It needs 64-bit atomics on the GPU (checked at start; otherwise a kernel of its own finds
+    it, as before) and checks itself against the CPU's choice at first use. Flash Next's head reads as before.
+  - `ARC_LOGITS_FULL=1` reads every row whole.
+  - `ARC_LAUNCH_STATS=1` logs per request how many steps were read sparse.
+  - `runz --sample-check` tests it.
 - **`ARC_XCPU_KCOPY=1` (opt-in): the CPU's expert results copied into the GPU's sum by a kernel.** With `ARC_XCPU`,
   the rows the CPU computed reach the GPU without breaking the token's work into separate pieces. It reads host
   memory directly, so it checks that the memory is the kind the GPU can read and otherwise copies as before. It can't

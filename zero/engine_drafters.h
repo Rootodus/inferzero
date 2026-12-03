@@ -874,6 +874,7 @@
   // predicts the token after row i's token). The DeltaNet states after each draft-free prefix are kept so that
   // verify_done() can drop rejected drafts.
   const std::vector<float>& verify(int tok, const std::vector<int>& drafts) {
+    deferred_ = false;  // (engine_compact.h)
     if (dsp_) return dsp_verify(tok, drafts);
     const int T = 1 + (int)drafts.size();
     if (drafts.empty() || (int)drafts.size() > max_drafts()) throw std::runtime_error("verify: too many drafts");
@@ -894,11 +895,12 @@
     spec_ = false;
     pos += T;
     head_rows(0, T, out_norm_, hver_);
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)hp.n_vocab * T * 4, spec_logits_host_.data(),
-                                 0, nullptr, nullptr));
+    if (!skip_logits_read())  // (engine_compact.h)
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)hp.n_vocab * T * 4, spec_logits_host_.data(),
+                                   0, nullptr, nullptr));
     if (pos > written_hi_) written_hi_ = pos;
     collect_profile();
-    return spec_logits_host_;
+    return host_rows(spec_logits_host_);
   }
   // The first `accepted` drafts of the last verify() turned out right; the rest are dropped.
   void verify_done(int accepted) {

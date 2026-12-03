@@ -711,6 +711,16 @@ class Server {
     std::vector<int> drafts;
     std::vector<float> rows;  // logits of the token and of each draft
     std::string failed;       // the pass that ran it threw (its request fails too)
+    // (docs/design-step-waits.md step 5, a step run alone: the rows compacted on the GPU instead of read, crows set and
+    //  rows empty. The sampler's touched tokens of recent + the drafts, and every one of them when pp_any (the presence
+    //  penalty may change before the draw), are gathered and left out of the cut, which holds `need` other logits, at
+    //  most dmax below their max)
+    bool compact = false, pp_any = false;
+    const Sampler* sampler = nullptr;
+    const std::vector<int>* recent = nullptr;
+    float dmax = 64.0f;
+    uint32_t need = 0;
+    std::vector<Engine::CompactRow> crows;
   };
   std::vector<GenStep*> gen_wait_;  // steps waiting for another request to run them
   int gen_active_ = 0;              // requests in their generation loop
@@ -757,13 +767,36 @@ class Server {
     auto hist = [&](int k) { return k == cur_slot_ ? &cached_ : &slots_[k].cached; };
     if (st.size() == 1) {
       GenStep& g = *st[0];
+      g.crows.clear();
+      struct Undefer { Engine& e; ~Undefer() { e.defer_logits = false; } } undefer{eng_};
       if (g.max_drafts > 0) {
         g.drafts = eng_.mtp_draft(g.tok, g.max_drafts, hist(g.slot));
         g.dflash = eng_.last_draft_dflash();
+        eng_.defer_logits = g.compact;
         const auto& lv = eng_.verify(g.tok, g.drafts);
-        g.rows.assign(lv.begin(), lv.begin() + (1 + g.drafts.size()) * V);
+        eng_.defer_logits = false;
+        if (!eng_.compact_pending()) g.rows.assign(lv.begin(), lv.begin() + (1 + g.drafts.size()) * V);
       } else {
-        g.rows = eng_.forward(&g.tok, 1);
+        eng_.defer_logits = g.compact;
+        const auto& lv = eng_.forward(&g.tok, 1);
+        eng_.defer_logits = false;
+        if (!eng_.compact_pending()) g.rows = lv;
+      }
+      if (eng_.compact_pending()) {  // (the rows stayed on the GPU: compacted, docs/design-step-waits.md step 5)
+        // (row i draws with recent + drafts[0, i): its penalty window, the last repeat_last_n of those, lies within the
+        //  window of recent alone (row 0's) and the drafts. So their union is gathered: touched(recent) and every draft.
+        //  touched(recent + drafts) took the window of the whole chain, which leaves out row 0's oldest tokens)
+        std::vector<int> extra = g.sampler->touched(*g.recent, V);
+        if (g.sampler->penalizes() || g.pp_any)
+          for (int t : g.drafts)
+            if (t >= 0 && t < V) extra.push_back(t);
+        if (g.pp_any)
+          for (int t : *g.recent)
+            if (t >= 0 && t < V) extra.push_back(t);
+        std::sort(extra.begin(), extra.end());
+        extra.erase(std::unique(extra.begin(), extra.end()), extra.end());
+        eng_.compact_logits(1 + (int)g.drafts.size(), g.dmax, g.need, extra, g.crows);
+        g.rows.clear();
       }
       return;
     }

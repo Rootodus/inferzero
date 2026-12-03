@@ -1092,6 +1092,44 @@ __kernel void decode_w8_sl(__global const uchar* raw, int N, int K, __global con
 #else
 #define HEAD_OUT(v) (v)
 #endif
+// -DHEAD_AMAX=V (one token's output head, docs/design-step-waits.md step 5, way 7: the row's argmax in the head's own
+// launch, 2026-12-03): each sub-group's best of its rows below V (the vocabulary: Inkling 2's head has rows past it)
+// as one 64-bit key, the value's bits in an order that sorts as the floats do (a NaN above all) and the row inverted
+// below them, so the largest key is max_element's (the first row holding the maximum); atom_max into amax[am_slot].
+// The other slot is zeroed by the launch's first work-item for the next token: no launch to clear it. The stores
+// are as before; not with Q2F, SPLITK or GU2 (their rows are final elsewhere)
+#ifdef HEAD_AMAX
+#pragma OPENCL EXTENSION cl_khr_int64_extended_atomics : enable
+#if defined(Q2F) || defined(SPLITK) || defined(GU2)
+#error "HEAD_AMAX: not with Q2F, SPLITK or GU2"
+#endif
+#define HEAD_AMAX_ARG , __global ulong* amax, int am_slot
+inline ulong amax_key(float v, int n) {
+  uint u = as_uint(v);
+  // (-0 as +0: max_element holds them equal and keeps the first)
+  u = isnan(v) ? 0xFFFFFFFFu : v == 0.0f ? 0x80000000u : (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+  return ((ulong)u << 32) | (ulong)(0xFFFFFFFFu - (uint)n);
+}
+#define AMAX_DECL ulong am_best = 0;
+// (the row's index in the head: c_off + n, so the pieces of a head in host memory, each a view of its rows written
+//  at c_off, give the whole head's indices)
+#define AMAX_ROW(v, n) if ((n) < N && c_off + (n) < HEAD_AMAX) am_best = max(am_best, amax_key((v), c_off + (n)));
+#define AMAX_END                                                                    \
+  if (get_sub_group_local_id() == 0 && am_best) atom_max(amax + am_slot, am_best); \
+  if (get_global_id(0) == 0) amax[am_slot ^ 1] = 0;
+// (the self-check's synthetic rows, engine_compact.h amax_selfcheck: the same key and 64-bit atom_max over n values,
+//  every work-item's best of a grid-strided share, so ties fall in different work-groups)
+__kernel void amax_probe(__global const float* v, int n, __global ulong* amax) {
+  ulong best = 0;
+  for (int i = get_global_id(0); i < n; i += get_global_size(0)) best = max(best, amax_key(v[i], i));
+  if (best) atom_max(amax, best);
+}
+#else
+#define HEAD_AMAX_ARG
+#define AMAX_DECL
+#define AMAX_ROW(v, n)
+#define AMAX_END
+#endif
 
 // -DQ2F (Gemma 4 two-pass mode, one token): the second pass fused in. Next to the activations' int8 values the
 // buffers hold their rounding residuals at fixed offsets (-DQ2_AQ bytes into aq, -DQ2_SC floats into asc, -DQ2_AB
@@ -1146,7 +1184,7 @@ __kernel void decode_w8_sl(__global const uchar* raw, int N, int K, __global con
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* aq,
                    __global const float* asc, __global const ushort* absum, int M, __global float* C, int c_off,
-                   int accumulate GU2_ARG) {
+                   int accumulate GU2_ARG HEAD_AMAX_ARG) {
   __local uint win_all[16][WIN_CALLS * 16];
   // (win_all holds 16 sub-groups' windows: the launches use work-groups of 256 or 64. A larger group would share
   //  windows, a silent race: it returns instead. Audit 2026-11-12 #7; uniform over the group, before any barrier)
@@ -1401,6 +1439,7 @@ __kernel void gemv(__global const uchar* raw, int N, int K, __global const uint*
     }
   }
 #endif  // (the window form)
+  AMAX_DECL
 #pragma unroll
   for (int r = 0; r < GROWS; ++r) {
 #ifdef Q2F
@@ -1413,8 +1452,10 @@ __kernel void gemv(__global const uchar* raw, int N, int K, __global const uint*
     const float v = HEAD_OUT(sub_group_reduce_add(acc[r]));
     const int n = r0 + r;
     if (lane == 0 && n < N) C[c_off + n] = accumulate ? C[c_off + n] + v : v;
+    AMAX_ROW(v, n)
 #endif
   }
+  AMAX_END
 #if defined(SPLITK) && !defined(Q2F)
   __local float part[16][GROWS];
   const int sg = get_sub_group_id() & 15;
@@ -1836,7 +1877,7 @@ __kernel void decode_w8_vb(__global const uchar* raw, int N, int K, __global con
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* aq,
                      __global const float* asc, __global const ushort* absum, int M, __global float* C, int c_off,
-                     int accumulate GU2_ARG) {
+                     int accumulate GU2_ARG HEAD_AMAX_ARG) {
   __local uint kt[VB_TABLES];
   vb_tables(kt, tabs);
   const int lane = get_sub_group_local_id();
@@ -1913,6 +1954,7 @@ __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uin
 #endif
     }
   }
+  AMAX_DECL
 #pragma unroll
   for (int r = 0; r < GROWS; ++r) {
 #ifdef Q2F
@@ -1925,8 +1967,10 @@ __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uin
     const float v = HEAD_OUT(sub_group_reduce_add(acc[r]));
     const int n = r0 + r;
     if (lane == 0 && n < N) C[c_off + n] = accumulate ? C[c_off + n] + v : v;
+    AMAX_ROW(v, n)
 #endif
   }
+  AMAX_END
 #if defined(SPLITK) && !defined(Q2F)
   __local float part[16][GROWS];
   const int sg = get_sub_group_id() & 15;

@@ -152,6 +152,54 @@ This matters only where not every expert fits: Flash Next on the B60 / B70, the 
   `partial_sort`.
 - A new reduction kernel needs an explicit local size, no spills, and a gpu_guard test.
 
+**Done (2026-12-03), with the review's changes:**
+- **The 40 T window alone doesn't work.** Measured on the 4B, the 27B and Flash Next, the logits within 24 nats of the
+  row's maximum (40 T at T 0.6) are a median of 202-211K of the 248K vocabulary; within 40 nats (T 1.0), all of it.
+  So the cut comes from the sampler's own truncation:
+  - greedy: the maximum;
+  - `top_k > 0`: the k-th largest logit;
+  - `top_k = 0` (256 in our sampler): the 256th largest.
+
+  The GPU finds the cut with a histogram of quarter-nat buckets below the maximum and keeps every logit at or above
+  it, in token order (`lg_max`, `lg_hist`, `lg_compact` in `zero/kernels/ops.cl`: 256-wide groups, an explicit local
+  size, no private memory or spills on the laptop).
+- **The host proves the draw exact or reads the whole row** (`Sampler::sample_sparse`, `tools/sampler.h`). Two
+  rules:
+  - **Rule A:** the 40 T window lies above the cut. The candidates are then exactly what `sample()` keeps.
+  - **Rule B:** at least k candidates, and the top k+1 values all different. The top k is then unique and sorted.
+
+  Otherwise nothing is drawn (the random generator is left untouched) and the whole row is read.
+- **Penalties never force the whole row.** The tokens that a logit bias or a penalty touches are left out of the GPU's
+  maximum and histogram (a bit mask). Their raw logits are gathered separately, and the host adjusts them with the
+  same float operations as `adjusted()`. With a penalty (`repeat_penalty` alone included) or a draft chain, the set
+  gathered is the union of every row's window: the generated tokens' last n and the drafts.
+- **No stale rows.** `forward()`, `verify()` and `dsp_verify()` clear the deferred flag first, so a call that does
+  not compact cannot leave the previous call's; a deferred call returns an empty row (`host_rows`), never the host
+  buffer's old contents.
+- **The whole row is kept:**
+  - for logprobs / `n_probs` (and the web UI's alternatives);
+  - for the tool and JSON constraints;
+  - with more than one slot;
+  - for a split model;
+  - for `--dump-logits`, KL and perplexity, which don't use this path.
+
+  Draft acceptance compares tokens only, so the `--mtp` / `--dflash` rows are compacted.
+- **GPU argmax:** runz's `--bench-pp` generation loop (no sampler) reads its greedy token from the output head's own
+  launch (way 7, the review's second round):
+  - each sub-group `atom_max`es a 64-bit key (ordered float bits, the row inverted) into one of two slots and zeroes
+    the other; the host reads 8 bytes;
+  - the slot flips with each such head launch, not each token, and a read is valid only if no head has written the
+    logits since (`logits_gen_`), so draft and verify heads make the host read the row;
+  - replay compares and updates the slot like any argument;
+  - it needs the device's 64-bit atomics (else `lg_max`) and passes a self-check at first use (the row and seven
+    synthetic rows against `max_element`);
+  - not with Q2F, split-K or split models.
+- **Switches and checks:**
+  - `ARC_LOGITS_FULL=1` reads every row whole;
+  - `ARC_LAUNCH_STATS=1` prints a line per request: `logits: sparse N / full M (reasons)`;
+  - `runz --sample-check` checks the GPU's compaction against a CPU copy bit for bit, and 72 sampler settings against
+    the full row.
+
 ## Order, checks, record
 
 - **Order:** 0, then 1 and 2, then 3, then 4 and 5. One branch per step, one commit per wait.

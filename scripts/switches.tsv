@@ -236,6 +236,7 @@ ARC_LOG_DIR	logs, profiles and the KL tools	no	userdoc	stays: a user option
 ARC_LOG_LEVEL	logs, profiles and the KL tools	no	userdoc	stays: a user option
 ARC_LOG_ROLL_KB	logs, profiles and the KL tools	no	kind	stays hidden: test / log / profile
 ARC_LOG_TOOLCALLS	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_LOGITS_FULL	command submission	no	docs	stays hidden: test / log / profile
 ARC_MEDIA_PASSES	the encoders (vision, audio, speech)	no	docs	stays hidden: test / log / profile
 ARC_MODEL_DIRS	the server and its files	no	userdoc	stays: a user option
 ARC_MOE_ASCT	the experts	yes	docs	catalog + tuner

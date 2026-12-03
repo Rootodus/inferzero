@@ -45,6 +45,7 @@ struct GemmRouteScope {
 // A dense layer's matrix: C[:, c_off..] (+)= x * w^T over Mp rows (today's matmul, its arguments unchanged)
 void linear(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32,
             const std::source_location from = std::source_location::current()) {
+  if (C == logits_) ++logits_gen_;  // (a head's rows: a compacted row's full one is read only while unchanged)
   if (!gemm_shared()) return matmul(name, w, Mp, C, ldc, c_off, acc, act32, from);
   gemm::GemmOp op;
   op.op = gemm::OpKind::Dense;

@@ -1635,6 +1635,7 @@ struct ClRt {
   bool soft_fail = false;  // (a failed compile, module or kernel creation throws instead of ending the process: XMX check)
   bool xmx = false;  // (the driver offers DPAS: Xe2 / Xe3, Arrow Lake H; the engine still checks it, Engine::xmx_check)
   bool block2d = false;  // (cl_intel_subgroup_2d_block_io: 2D block loads, Xe2 / Xe3; zero/xe2/engine_xe2.h ARC_GEMM_2D)
+  bool i64max = false;  // (cl_khr_int64_base_atomics and _extended_atomics: the output head's own argmax, engine_compact.h)
   // the old-driver warning in words, empty when none (serverz's /props "driver_warning": the web UI's banner, the
   // launchers' line); copy it under its lock
   static std::string& driver_warning() { static std::string s; return s; }
@@ -1734,6 +1735,8 @@ struct ClRt {
       if (zrt::rcl::getDeviceInfo(cldev, 0x1030, ext.size() - 1, ext.data(), &ret) == 0) {
         xmx = ext.find("cl_intel_subgroup_matrix_multiply_accumulate") != std::string::npos;
         block2d = ext.find("cl_intel_subgroup_2d_block_io") != std::string::npos;
+        i64max = ext.find("cl_khr_int64_base_atomics") != std::string::npos &&
+                 ext.find("cl_khr_int64_extended_atomics") != std::string::npos;
       }
       if (getenv("ARC_NO_XMX") && atoi(getenv("ARC_NO_XMX")) != 0) xmx = false;
     }

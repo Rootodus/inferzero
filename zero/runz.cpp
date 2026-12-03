@@ -5,6 +5,7 @@
 #include "../src/full_speed.h"
 #include "engine.h"  // inferzero (Level Zero)
 #include "../src/tokenizer.h"
+#include "../tools/sampler.h"  // (--sample-check: the server's sampler on compacted rows)
 #include <cstdio>
 #include <cwctype>
 #include <fstream>
@@ -734,6 +735,9 @@ static int run_main(int argc, char** argv) {
             "                        not with a MoE model, whose routing the host reads (said, the passes run)\n"
             "  --slots-check        two conversations (the prompt's halves) alone, then held at once in slots 0 and 1\n"
             "                        with their steps interleaved and batched: every logit must be bit for bit the same\n"
+            "  --sample-check       the logits compacted on the GPU (docs/design-step-waits.md step 5) against the full\n"
+            "                        rows: the GPU's candidates equal the CPU's, and the server's sampler takes the same\n"
+            "                        tokens from them over a grid of settings (with --mtp also the verify rows)\n"
             "  --bench-batch N       time of a batched decoding step over 1..N slots against one slot alone; with --gpus,\n"
             "                        first a check that the batched steps' logits equal each slot's alone, bit for bit\n"
             "  --perplexity F        perplexity of a text file (llama-perplexity method: second half of each chunk scored)\n"
@@ -788,6 +792,7 @@ static int run_main(int argc, char** argv) {
   int n_gen = 16, chunk = 0, ctx = 0, bench_pp = 0, feed_step = 0, gpus = 1;
   EngineOptions eo;
   bool prof = false, show = false, prof_gen = false, kl_decode = false, slots_check = false, must_fit = false;
+  bool sample_check = false;
   int bench_batch = 0;
   std::string split_mode = "tensor";  // (--split tensor | layer: zero/mgpu/engine_tp.h or engine_pp.h)
   std::vector<double> split_shares;   // (--tensor-split a,b,...: each GPU's share of the layers with --split layer)
@@ -851,6 +856,7 @@ static int run_main(int argc, char** argv) {
     else if (a == "--copy-draft") eo.copy_draft = true;  // (R1: drafts copied from the context where it repeats)
     else if (a == "--kl-ref") kl_ref = next();
     else if (a == "--slots-check") slots_check = true;
+    else if (a == "--sample-check") sample_check = true;
     else if (a == "--bench-batch") bench_batch = atoi(next());
     else if (a == "--ring-snap-test") ring_snap_test = true;
     else if (a == "--snap-test") snap_test = true;
@@ -1522,6 +1528,224 @@ static int run_main(int argc, char** argv) {
       }
     return 0;
   }
+  if (sample_check) {
+    // docs/design-step-waits.md step 5: every generated row (n_gen one-token steps, then with --mtp n_gen verify
+    // passes) compacted on the GPU six ways and read in full: the GPU's cut, candidates and gathered logits must
+    // equal the CPU's from the full row, and each sampler setting of the grid (pairs with the same seed) must take the
+    // same token from the compacted row (or fall back to the full one) as from the full row. The text is the greedy
+    // one; the penalties' recent tokens are the prompt's last 64 and the generated ones.
+    if (!eng.compact_ok()) { printf("sample check: no compaction on this engine (a split model, or rows not n_vocab)\n"); return 1; }
+    if (toks.empty()) { zlog::eprintf("--sample-check needs a prompt\n"); return 1; }
+    const int V = eng.hp.n_vocab;
+    std::vector<SamplingParams> grid;
+    {
+      const float temps[] = {0.0f, 0.6f, 1.0f};
+      const int ks[] = {20, -1, 0};
+      int c = 0;
+      for (float t : temps)
+        for (int k : ks)
+          for (int pen = 0; pen < 5; ++pen) {
+            SamplingParams p;
+            p.temperature = t;
+            p.top_k = k;
+            p.top_p = (c % 2) ? 0.8f : 0.95f;
+            p.min_p = (c % 3 == 1) ? 0.05f : 0.0f;
+            if (pen == 1) p.presence_penalty = 1.5f;
+            if (pen == 2) p.frequency_penalty = 0.5f, p.repeat_penalty = 1.1f;
+            if (pen == 3) p.logit_bias = {{13, 5.0f}, {198, -100.0f}, {(int)(c * 7919 % V), 3.0f}}, p.presence_penalty = -0.5f;
+            if (pen == 4) p.repeat_penalty = 1.1f, p.repeat_last_n = 64;  // (a window shorter than the recent tokens)
+            for (uint64_t seed : {1ull, 2ull}) {
+              p.seed = seed;
+              p.has_seed = true;
+              grid.push_back(p);
+            }
+            ++c;
+          }
+    }
+    std::vector<Sampler> fs, ss;
+    for (const auto& p : grid) fs.emplace_back(p), ss.emplace_back(p);
+    std::vector<int> rec(toks.end() - std::min<size_t>(64, toks.size()), toks.end());
+    eng.reset();
+    std::vector<float> full = eng.forward(toks.data(), (int)toks.size());
+    auto argmax = [&](const std::vector<float>& l) { return (int)(std::max_element(l.begin(), l.end()) - l.begin()); };
+    int tok = argmax(full);
+    // the compactions of each row: (dmax, need beyond the touched tokens); need 0: the cut is max - dmax
+    constexpr int NC = 6;
+    const float dmaxs[NC] = {0.0f, 40.0f * 0.6f, 40.0f + 2.0f, 64.0f, 64.0f, 64.0f};
+    const uint32_t needs[NC] = {0, 0, 0, 21, 257, 2};
+    long rows = 0, gpu_bad = 0, draws = 0, exact = 0, bad = 0, fallback_rows = 0, am_eq = 0, am_bad = 0, am_none = 0;
+    std::vector<long> win06, win10;  // (per row: the logits within 24 / 40 of the max)
+    std::map<std::string, long> why_full;  // (the draws that took the full row, by sample_sparse's reason)
+    std::vector<Engine::CompactRow> cr[NC];
+    struct Undefer { Engine& e; ~Undefer() { e.defer_logits = false; } } undefer{eng};
+    // one deferred pass's rows: the four compactions checked against the full rows, then the grid sampled per row
+    auto check_rows = [&](int R, const std::vector<int>& row_rec_extra) {
+      std::vector<int> extra;
+      {
+        // (as the server gathers them: row r's recent tokens are rec + the chain's first r, so its penalty window lies
+        //  within rec's window and the chain: touched(rec), and the chain where a penalty is on)
+        bool pen = false;
+        for (auto& s : ss) {
+          const auto t = s.touched(rec, V);
+          extra.insert(extra.end(), t.begin(), t.end());
+          pen = pen || s.penalizes();
+        }
+        if (pen)
+          for (int t : row_rec_extra)
+            if (t >= 0 && t < V) extra.push_back(t);
+        std::sort(extra.begin(), extra.end());
+        extra.erase(std::unique(extra.begin(), extra.end()), extra.end());
+      }
+      for (int d = 0; d < NC; ++d) eng.compact_logits(R, dmaxs[d], needs[d], extra, cr[d]);
+      std::vector<uint8_t> in_p(V, 0);
+      for (int t : extra) in_p[t] = 1;
+      std::vector<std::vector<float>> fr(R);
+      for (int r = 0; r < R; ++r)
+        if (!eng.full_row(r, fr[r])) { printf("sample check: full_row(%d) refused right after the compaction\n", r); ++gpu_bad; return; }
+      for (int r = 0; r < R; ++r) {
+        ++rows;
+        const auto& l = fr[r];
+        // (the GPU's: the max and the histogram over the tokens not gathered, in_p; NaN anywhere)
+        float mx = -std::numeric_limits<float>::infinity(), mx_all = mx;
+        bool nan = false;
+        for (int i = 0; i < V; ++i) {
+          const float v = l[i];
+          nan = nan || std::isnan(v);
+          if (!in_p[i]) mx = v > mx ? v : mx;
+          mx_all = v > mx_all ? v : mx_all;
+        }
+        size_t n06 = 0, n10 = 0;  // (the sampler's 40 T window at T 0.6 and 1.0, from the row's max)
+        for (float v : l) n06 += v >= mx_all - 24.0f, n10 += v >= mx_all - 40.0f;
+        win06.push_back((long)n06);
+        win10.push_back((long)n10);
+        uint32_t hist[256] = {};
+        for (int i = 0; i < V; ++i) {
+          const float dd = (mx - l[i]) * 4.0f;
+          if (!in_p[i] && dd < 256.0f) ++hist[(uint32_t)dd];
+        }
+        for (int d = 0; d < NC; ++d) {
+          const auto& c = cr[d][r];
+          float delta = dmaxs[d];
+          if (needs[d]) {
+            const uint32_t need = needs[d];
+            uint32_t cum = 0;
+            for (uint32_t b = 0; b < 256; ++b)
+              if ((cum += hist[b]) >= need) { delta = std::min(dmaxs[d], (float)(b + 1) * 0.25f); break; }
+          }
+          const float cut = mx - delta;
+          size_t n_ge = 0;
+          for (float v : l) n_ge += v >= cut;
+          const bool want_complete = !nan && n_ge <= 16384;  // (engine_compact.h kCompactCap)
+          bool ok = c.V == V && std::memcmp(&c.cut, &cut, 4) == 0 && c.complete == want_complete;
+          if (c.complete) {
+            size_t j = 0;
+            for (int i = 0; i < V && ok; ++i)
+              if (l[i] >= cut) ok = j < c.cand.size() && c.cand[j].first == i && std::memcmp(&c.cand[j].second, &l[i], 4) == 0, ++j;
+            ok = ok && j == c.cand.size();
+          } else fallback_rows += !nan;
+          for (const auto& [t, v] : c.extra) ok = ok && std::memcmp(&v, &l[t], 4) == 0;
+          if (!ok && gpu_bad++ < 5)
+            printf("sample check: row %ld, compaction %d (cut %.4f, the CPU's %.4f, %zu candidates): the GPU's differs from the CPU's\n",
+                   rows, d, c.cut, cut, c.cand.size());
+        }
+        std::vector<int> rr = rec;
+        rr.insert(rr.end(), row_rec_extra.begin(), row_rec_extra.begin() + r);
+        for (size_t g = 0; g < grid.size(); ++g) {
+          // (greedy: the cut holding 2 + the touched; a top k: the cut holding k + 1 + the touched, then 40 T's; no
+          //  top k: 40 T's; then the full row)
+          const float T = grid[g].temperature;
+          const int k40 = T < 0.7f ? 1 : 2;
+          std::vector<int> tries;
+          if (T <= 0.0f) tries = {5, 0};
+          else if (grid[g].top_k > 0) tries = {3, k40};
+          else if (grid[g].top_k == 0) tries = {4, k40};
+          else tries = {k40};
+          const int b = fs[g].sample(l, rr);
+          int a = -1;
+          ++draws;
+          bool got = false;
+          for (int d : tries) {
+            Sampler::SparseRow s;
+            s.V = cr[d][r].V, s.cut = cr[d][r].cut, s.complete = cr[d][r].complete, s.cand = cr[d][r].cand, s.extra = cr[d][r].extra;
+            if ((got = ss[g].sample_sparse(s, rr, a))) break;
+          }
+          if (got) ++exact;
+          else ++why_full[ss[g].sparse_why()], a = ss[g].sample(l, rr);
+          if (a != b && bad++ < 5) printf("sample check: row %ld, setting %zu: %d from the compacted row, %d from the full one\n", rows, g, a, b);
+        }
+      }
+    };
+    for (int i = 0; i < n_gen; ++i) {
+      eng.defer_logits = true;
+      eng.forward(&tok, 1);
+      eng.defer_logits = false;
+      check_rows(1, {});
+      std::vector<float> l;
+      eng.full_row(0, l);
+      rec.push_back(tok);
+      tok = argmax(l);
+      // (the head's own argmax, decode.cl -DHEAD_AMAX: max_element's token, or none where the head has no such form)
+      if (int ht = -1; !eng.head_argmax(ht)) {
+        ++am_none;
+      } else if (ht == tok) {
+        ++am_eq;
+      } else if (am_bad++ < 5) {
+        printf("sample check: row %d: the head's argmax %d, max_element %d\n", i, ht, tok);
+      }
+    }
+    printf("sample check: the head's own argmax: %ld equal to max_element, %ld differ, %ld rows without it\n", am_eq, am_bad,
+           am_none);
+    gpu_bad += am_bad;
+    if (am_eq + am_bad > 0) {  // (the same key on synthetic rows: ties across work-groups, negatives, -0 / +0, -inf)
+      const std::string why = eng.amax_selfcheck();
+      printf("sample check: the head's argmax on synthetic rows: %s\n", why.empty() ? "equal to max_element" : why.c_str());
+      if (!why.empty()) ++gpu_bad;
+    }
+    {  // a full row is refused once another head has written the logits
+      const std::vector<float> nl = eng.forward(&tok, 1);
+      std::vector<float> l;
+      const bool stale = !eng.full_row(0, l);
+      printf("sample check: a full row refused after the next pass: %s\n", stale ? "yes" : "NO");
+      gpu_bad += !stale;
+      rec.push_back(tok);
+      tok = argmax(nl);
+    }
+    if (eng.has_mtp) {
+      for (int i = 0; i < n_gen; ++i) {
+        const std::vector<int> drafts = eng.mtp_draft(tok, std::max(1, eng.opt.mtp_drafts));
+        if (drafts.empty()) break;
+        eng.defer_logits = true;
+        eng.verify(tok, drafts);
+        eng.defer_logits = false;
+        std::vector<int> chain{tok};
+        chain.insert(chain.end(), drafts.begin(), drafts.end());
+        check_rows(1 + (int)drafts.size(), chain);
+        size_t acc = 0;
+        std::vector<float> l;
+        for (;;) {
+          eng.full_row((int)acc, l);
+          const int t = argmax(l);
+          if (acc < drafts.size() && t == drafts[acc]) { ++acc; continue; }
+          rec.insert(rec.end(), chain.begin(), chain.begin() + 1 + acc);
+          tok = t;
+          break;
+        }
+        eng.verify_done((int)acc);
+      }
+    }
+    printf("sample check: %ld rows, 6 compactions each: the GPU's equal to the CPU's: %s (%ld rows past the cap)\n", rows,
+           gpu_bad ? "NO" : "yes", fallback_rows);
+    printf("sample check: %zu settings, %ld draws: %ld from the compacted row, %ld differ\n", grid.size(), draws, exact, bad);
+    for (const auto& [why, n] : why_full) printf("sample check: the full row, %ld draws: %s\n", n, why.c_str());
+    for (auto* w : {&win06, &win10})
+      if (!w->empty()) {
+        std::sort(w->begin(), w->end());
+        printf("sample check: logits within %d of the row's max (the 40 T window at T %.1f): median %ld, p90 %ld, max %ld of %d\n",
+               w == &win06 ? 24 : 40, w == &win06 ? 0.6 : 1.0, (*w)[w->size() / 2], (*w)[w->size() * 9 / 10], w->back(), V);
+      }
+    printf("sample check: %s\n", gpu_bad || bad ? "FAILED" : "passed");
+    return gpu_bad || bad ? 1 : 0;
+  }
   if (slots_check) {
     // conversation A = the first half of the prompt, B = the second half; each prompt fed in two calls, then n_gen
     // greedy tokens one by one, then (when the engine drafts) n_gen more with drafts. Alone: one after the other in
@@ -1832,14 +2056,33 @@ static int run_main(int argc, char** argv) {
     //  and counted as without it (tg, ARC_LAUNCH_STATS' lines, GPU idle = the plain step less the kernels); the
     //  Researcher's review of step 0, design-step-waits.md)
     double prof_k_ms = 0;
+    // (a step and its greedy token: the GPU's argmax where the engine compacts rows (docs/design-step-waits.md step 5:
+    //  the row's maximum and the first token holding it, as max_element; a NaN row is read whole), else the row read;
+    //  ARC_LOGITS_FULL=1: the row read, as before)
+    std::vector<Engine::CompactRow> amax;
+    std::vector<float> amax_row;
+    auto gen_step = [&](int t) {
+      if (!eng.compact_ok()) {
+        const auto& lg = eng.forward(&t, 1);
+        return (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+      }
+      struct Undefer { Engine& e; ~Undefer() { e.defer_logits = false; } } undefer{eng};
+      eng.defer_logits = true;
+      const auto& lg = eng.forward(&t, 1);
+      eng.defer_logits = false;
+      if (!eng.compact_pending()) return (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+      // (the head's own argmax first: no launch of its own; else, as before, lg_max / lg_compact)
+      if (int ht = -1; eng.head_argmax(ht)) return ht;
+      eng.compact_logits(1, 0.0f, 0, {}, amax);
+      if (amax[0].complete && !amax[0].cand.empty()) return amax[0].cand[0].first;
+      eng.full_row(0, amax_row);
+      return (int)(std::max_element(amax_row.begin(), amax_row.end()) - amax_row.begin());
+    };
     if (prof_gen && n_gen > 0) {
       eng.prof_clear();
       prof = true;
       eng.profile = true;
-      for (int i = 0; i < n_gen; ++i) {
-        const auto& lg = eng.forward(&tok, 1);
-        tok = (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
-      }
+      for (int i = 0; i < n_gen; ++i) tok = gen_step(tok);
       eng.profile = false;
       for (auto& [nm, kms] : eng.prof_ms)
         if (nm.size() < 6 || nm.compare(nm.size() - 6, 6, " (CPU)") != 0) prof_k_ms += kms;  // (the host CPU's rows: not GPU)
@@ -1851,8 +2094,7 @@ static int run_main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < n_gen; ++i) {
       const auto ts = std::chrono::steady_clock::now();
-      const auto& lg = eng.forward(&tok, 1);
-      tok = (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+      tok = gen_step(tok);
       step_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

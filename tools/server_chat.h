@@ -700,6 +700,35 @@
     size_t call_from = std::string::npos;  // where the open tool call's text starts (after <|tool_call>)
     int n_tool_tok = 0, n_tool_fixed = 0;   // tokens drawn inside tool calls; of them, a refused first choice
     int n_batched = 0;  // (--slots: steps run in one pass with other requests')
+    // docs/design-step-waits.md step 5: a step run alone has its rows compacted on the GPU instead of read whole; the
+    // plain sampler draws from the compacted row when that gives exactly its token (tools/sampler.h sample_sparse),
+    // anything else reads the full row from the GPU (full_logits). Not with logprobs, nor with --slots (a batched
+    // step's rows are read whole); ARC_LOGITS_FULL=1: never. The drafts' acceptance compares tokens only (a draft is
+    // kept when it is the token drawn), so verify rows are compacted too.
+    const bool compact = eng_.compact_ok() && !want_lp && slots_.size() <= 1;
+    std::vector<Engine::CompactRow> crows;  // (the last step's rows, compacted)
+    int crow = -1;                          // (the row of crows that is this token's; -1: `logits` holds it)
+    Sampler::SparseRow sp_row;
+    long n_sparse = 0, n_fullrow = 0;
+    std::map<std::string, long> full_why;  // (the compacted rows' tokens drawn from the full row, by reason)
+    auto take_row = [&](int r) {
+      Engine::CompactRow& c = crows[(size_t)r];
+      crow = r;
+      sp_row.V = c.V, sp_row.cut = c.cut, sp_row.complete = c.complete;
+      sp_row.cand = std::move(c.cand);
+      sp_row.extra = std::move(c.extra);
+    };
+    auto full_logits = [&](const char* why = nullptr) -> std::vector<float>& {
+      if (crow >= 0) {
+        if (why) ++full_why[why];
+        if (!eng_.full_row(crow, logits)) throw std::runtime_error("the step's logits were overwritten before its token was drawn");
+        crow = -1;
+        ++n_fullrow;
+        for (int nt : {no_call_tok, no_call_tok2})  // (as the full row has them below)
+          if (nt >= 0 && (size_t)nt < logits.size()) logits[(size_t)nt] = -1e30f;
+      }
+      return logits;
+    };
     ++gen_active_;
     struct GenLeave {  // (requests waiting for this one to lead their steps run them themselves)
       Server& s;
@@ -718,8 +747,13 @@
         t = forced.front();
         forced.erase(forced.begin());
       } else {
-        if (no_call_tok >= 0 && (size_t)no_call_tok < logits.size()) logits[(size_t)no_call_tok] = -1e30f;  // (tool_choice none; not -INFINITY: fast math)
-        if (no_call_tok2 >= 0 && (size_t)no_call_tok2 < logits.size()) logits[(size_t)no_call_tok2] = -1e30f;
+        if (crow >= 0) {  // (the compacted row: the same values set)
+          for (int nt : {no_call_tok, no_call_tok2})
+            if (nt >= 0 && (size_t)nt < V) sp_row.set(nt, -1e30f);
+        } else {
+          if (no_call_tok >= 0 && (size_t)no_call_tok < logits.size()) logits[(size_t)no_call_tok] = -1e30f;  // (tool_choice none; not -INFINITY: fast math)
+          if (no_call_tok2 >= 0 && (size_t)no_call_tok2 < logits.size()) logits[(size_t)no_call_tok2] = -1e30f;
+        }
         // the answer has begun: no reasoning, or the reasoning block is closed
         const size_t tclose = co.enable_thinking ? text.find(think_close_) : 0;
         const bool answering = tclose != std::string::npos;
@@ -739,7 +773,7 @@
           //  candidate parsed from the call's start, as before)
           static const bool tool_memo = !getenv("ARC_TOOL_PREFIX") || atoi(getenv("ARC_TOOL_PREFIX")) != 0;
           tcon::Step step(*tcc, call, tool_memo);
-          t = sampler.sample_allowed(logits, gen, [&](int tok) {
+          t = sampler.sample_allowed(full_logits("constrained output"), gen, [&](int tok) {
             const std::string pc = tok_.piece(tok);
             bool ok = !pc.empty() && (!tok_.is_special(tok) || tcc->special_ok(pc)) && step.ok(pc);
             if (first && !ok) { ++n_tool_fixed; refused = tok; }
@@ -791,7 +825,7 @@
               buf.append(p, n);
               return jc->check(buf) != jcon::FAIL;
             };
-            t = sampler.sample_allowed(logits, gen, [&](int tok) {
+            t = sampler.sample_allowed(full_logits("constrained output"), gen, [&](int tok) {
               if (tok_.is_special(tok)) return false;  // (control tokens are never part of the JSON text)
               const std::string& pc = tok_.piece(tok);
               bool ok = !pc.empty();
@@ -820,8 +854,11 @@
                       tok_.piece(first).c_str(), t >= 0 ? tok_.piece(t).c_str() : "-");
             if (t < 0) t = stop_ids_.empty() ? tok_.eos : stop_ids_.front();
           }
+        } else if (crow >= 0 && sampler.sample_sparse(sp_row, gen, t)) {
+          ++n_sparse;  // (the compacted row held the token sample() would draw)
         } else {
-          t = sampler.sample(logits, gen);
+          if (crow >= 0) ++full_why[sampler.sparse_why()];
+          t = sampler.sample(full_logits(), gen);
         }
       }
       if (want_lp && std::find(stop_ids_.begin(), stop_ids_.end(), t) == stop_ids_.end()) {
@@ -895,7 +932,8 @@
       if (client_gone()) { finish = "cancelled"; break; }
       if ((int)cached_.size() + 1 >= eng_.ctx) break;
       if (draft_ok) {  // the logits after an accepted draft are already known
-        logits.assign(vrows.begin() + acc * V, vrows.begin() + (acc + 1) * V);
+        if (!crows.empty()) take_row((int)acc);
+        else logits.assign(vrows.begin() + acc * V, vrows.begin() + (acc + 1) * V);
         continue;
       }
       take_turns(lock, my_slot);  // (--slots; the drafts are settled here)
@@ -904,21 +942,46 @@
       st.slot = my_slot;
       st.tok = t;
       st.max_drafts = spec && (int)cached_.size() + 4 < eng_.ctx && i + 1 < max_tokens ? std::min(eng_.opt.mtp_drafts, max_tokens - i - 1) : 0;
+      if (compact) {
+        // (the cut holds the logits the draw needs beyond the touched ones: 2 for greedy, top_k + 1 for a top k (256
+        //  when 0); no top k: every logit within 40 temperatures, the sampler's candidates)
+        st.compact = true;
+        st.sampler = &sampler;
+        st.recent = &gen;
+        st.pp_any = think_pp != 0.0f || sp.presence_penalty != 0.0f;
+        st.need = sp.temperature <= 0.0f ? 2 : sp.top_k > 0 ? (uint32_t)sp.top_k + 1 : sp.top_k == 0 ? 257 : 0;
+        st.dmax = st.need ? 64.0f : 40.0f * sp.temperature;
+      }
+      crows.clear();
+      crow = -1;
       gen_step(lock, st, my_slot);
       n_batched += st.batched ? 1 : 0;
       cached_.push_back(t);
+      if (!st.crows.empty()) {
+        crows = std::move(st.crows);
+        take_row(0);
+      }
       if (st.max_drafts > 0) {
         drafts = std::move(st.drafts);
         vrows = std::move(st.rows);
-        logits.assign(vrows.begin(), vrows.begin() + V);
+        if (crows.empty()) logits.assign(vrows.begin(), vrows.begin() + V);
         acc = 0;
         n_drafts += (int)drafts.size();
         dr_cur = st.dflash ? 1 : 0;
         ++dr_steps[dr_cur];
         dr_drafts[dr_cur] += (int)drafts.size();
-      } else {
+      } else if (crows.empty()) {
         logits = std::move(st.rows);
       }
+    }
+    if (compact && (n_sparse || n_fullrow)) {  // (ARC_LAUNCH_STATS=1: in the log at info, for the owners' logs)
+      std::string why;
+      for (const auto& [w, n] : full_why) why += (why.empty() ? " (" : ", ") + w + ": " + std::to_string(n);
+      if (!why.empty()) why += ")";
+      if (zrt::launch_stats)
+        LOG_INF("[%s] logits: sparse %ld / full %ld%s\n", id.c_str(), n_sparse, n_fullrow, why.c_str());
+      else
+        LOG_DBG("[%s] logits: sparse %ld / full %ld%s\n", id.c_str(), n_sparse, n_fullrow, why.c_str());
     }
     if (!drafts.empty()) eng_.verify_done((int)acc);  // the loop ended before all drafts were decided
     const double gen_ms = ms_since(t_gen);

@@ -367,6 +367,61 @@ int main() {
              pen ? "with penalties / bias" : "default parameters", n, wide, tails, bad, badcalls);
     expect(bad == 0 && badcalls == 0, what);
   }
+  // ---- sample_sparse() (docs/design-step-waits.md step 5): from a row compacted as the GPU does (every token with
+  //      raw >= max - delta, the touched tokens' raw logits), the same tokens and random draws as sample() on the
+  //      full row, or false and nothing drawn (the caller then samples the full row). Ties (mode 1), a caller's
+  //      override (set), NaN rows, and deltas below / at / above 40 T.
+  for (int pen = 0; pen < 2; ++pen) {
+    int n = 0, exact = 0, bad = 0;
+    for (int c = 0; c < 600; ++c) {
+      const int V = 300 + (int)(g() % 5000);
+      SamplingParams p = rand_params(g, V, pen != 0);
+      if (pen && g() % 4 == 0) p.logit_bias.push_back({(int)(g() % V), -100.0f});
+      Sampler full(p), sp(p);
+      std::vector<int> rec = rand_recent(g, V);
+      for (int step = 0; step < 4; ++step) {
+        std::vector<float> l = rand_logits(g, V, (c + step) % 3);
+        if (c % 50 == 7 && step == 2) l[g() % V] = NAN;
+        const int over = (c % 5 == 3) ? (int)(g() % V) : -1;  // (the server's tool_choice none on one token)
+        const float deltas[] = {0.0f, 40.0f * p.temperature, 40.0f * p.temperature + 3.0f, 5.0f, 1.0f, 2.5f};
+        const float delta = deltas[g() % 6];
+        Sampler::SparseRow s;
+        s.V = V;
+        // (masked, as the GPU's lg_max: R from the tokens the sampler leaves alone, the touched ones out of it, so a
+        //  penalized or biased token at the top moves neither R nor the cut; every token >= the cut is still a
+        //  candidate, touched or not. Else R over the whole row)
+        const std::vector<int> tch = sp.touched(rec, V);
+        const bool masked = (c + step) % 2 == 1;
+        std::vector<uint8_t> in_p(V, 0);
+        if (masked)
+          for (int t : tch) in_p[t] = 1;
+        float R = -INFINITY;
+        bool nan = false;
+        for (int i = 0; i < V; ++i) {
+          nan = nan || std::isnan(l[i]);
+          if (!in_p[i]) R = std::max(R, l[i]);
+        }
+        if (R == -INFINITY) R = l[0];  // (every token touched: any cut; the rules decide)
+        s.cut = R - delta;
+        s.complete = !nan;
+        for (int i = 0; i < V; ++i)
+          if (l[i] >= s.cut) s.cand.push_back({i, l[i]});
+        for (int t : tch) s.extra.push_back({t, l[t]});
+        if (over >= 0) { l[over] = -1e30f; s.set(over, -1e30f); }
+        int a = -1;
+        const int b = full.sample(l, rec);
+        ++n;
+        if (sp.sample_sparse(s, rec, a)) ++exact;
+        else a = sp.sample(l, rec);
+        bad += a != b;
+        rec.push_back(b);
+      }
+    }
+    char what[200];
+    snprintf(what, sizeof what, "sample_sparse(): %s: the same tokens and draws as sample() (%d steps, %d from the "
+             "compacted row, %d differ)", pen ? "with penalties / bias" : "default parameters", n, exact, bad);
+    expect(bad == 0 && exact > n / 4, what);
+  }
   if (fails) {
     printf("%d FAILED\n", fails);
     return 1;

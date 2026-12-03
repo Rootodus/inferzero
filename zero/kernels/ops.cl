@@ -1084,4 +1084,128 @@ __kernel void wcopy_w(__global const uint* s, ulong so, __global uint* d, ulong 
   if (i < n) d[doff + i] = s[so + i];
 }
 
+// A generated token's logits compacted for the host's sampler (docs/design-step-waits.md step 5, Engine::
+// compact_logits). Grid (G x 256, rows), an explicit local size of 256 (the local reductions are laid out for it).
+// lg_max: group g of row r takes the max of its chunk [g chunk, (g+1) chunk) and whether it holds a NaN, into part;
+// group 0 zeroes the row's count and histogram. lg_hist: R = the row's max from the parts; the logits within 64 of it
+// counted in 256 buckets of a quarter, bucket (uint)((R - v) * 4). lg_compact: delta = the smallest bucket edge e / 4
+// whose buckets below hold at least `need` logits, at most dmax (need 0: dmax); cut = R - delta; every logit >= cut
+// appended as (token, bits) at a slot from the row's counter (any order: the host sorts), slots slot-major so that the
+// first n of every row are one read; past cap only counted (the host then reads the row); and the logits of the
+// n_extra tokens in extra gathered. The host checks its sampler's conditions against the cut it reads, so the cut's
+// choice decides only how often the compacted row is enough, never a token. With use_mask, the tokens whose bit is
+// set in mask (the ones the sampler may change: their raw logits are gathered) count neither in R nor in the
+// histogram, so a penalty on the most likely token doesn't move the cut; they are still appended when >= cut.
+// out: [rows][4] count, cut, NaN, R; [rows][n_extra]; the pairs. hist: [rows][256].
+__kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void lg_max(__global const float* lg, uint V, uint ld, uint chunk, __global uint* part, __global uint* out,
+            __global uint* hist, __global const uint* mask, uint use_mask) {
+  const uint g = get_group_id(0), G = get_num_groups(0), r = get_group_id(1), l = get_local_id(0);
+  __local float m[256];
+  __local uint nn[256];
+  const uint lo = g * chunk, hi = min(lo + chunk, V);
+  float mx = -INFINITY;
+  uint nan = 0;
+  for (uint i = lo + l; i < hi; i += 256) {
+    const float v = lg[(ulong)r * ld + i];
+    nan |= (as_uint(v) & 0x7fffffffu) > 0x7f800000u ? 1u : 0u;
+    const uint p = use_mask ? (mask[i >> 5] >> (i & 31)) & 1u : 0u;  // (a token the sampler may change: not in R)
+    mx = !p && v > mx ? v : mx;
+  }
+  m[l] = mx;
+  nn[l] = nan;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint s = 128; s > 0; s >>= 1) {
+    if (l < s) {
+      m[l] = m[l + s] > m[l] ? m[l + s] : m[l];
+      nn[l] |= nn[l + s];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (l == 0) {
+    part[((ulong)r * G + g) * 2] = as_uint(m[0]);
+    part[((ulong)r * G + g) * 2 + 1] = nn[0];
+    if (g == 0) out[(ulong)r * 4] = 0u;
+  }
+  if (g == 0) hist[(ulong)r * 256 + l] = 0u;
+}
+__kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void lg_hist(__global const float* lg, uint V, uint ld, uint chunk, __global const uint* part, __global uint* hist,
+             __global const uint* mask, uint use_mask) {
+  const uint g = get_group_id(0), G = get_num_groups(0), r = get_group_id(1), l = get_local_id(0);
+  __local uint lh[256];
+  __local float R_s;
+  lh[l] = 0u;
+  if (l == 0) {
+    float R = -INFINITY;
+    for (uint j = 0; j < G; ++j) {
+      const float v = as_float(part[((ulong)r * G + j) * 2]);
+      R = v > R ? v : R;
+    }
+    R_s = R;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float R = R_s;
+  const uint lo = g * chunk, hi = min(lo + chunk, V);
+  for (uint i = lo + l; i < hi; i += 256) {
+    const float d = (R - lg[(ulong)r * ld + i]) * 4.0f;  // (NaN, an infinite R or logit: not < 256, not counted)
+    const uint p = use_mask ? (mask[i >> 5] >> (i & 31)) & 1u : 0u;
+    if (!p && d < 256.0f) atomic_inc(&lh[(uint)d]);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (lh[l]) atomic_add(&hist[(ulong)r * 256 + l], lh[l]);
+}
+__kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void lg_compact(__global const float* lg, uint V, uint ld, uint chunk, __global const uint* part,
+                __global const uint* hist, uint need, float dmax, __global const int* extra, uint n_extra,
+                __global uint* out, uint rows, uint cap) {
+  const uint g = get_group_id(0), G = get_num_groups(0), r = get_group_id(1), l = get_local_id(0);
+  __local float R_s, d_s;
+  __local uint nan_s;
+  if (l == 0) {
+    float R = -INFINITY;
+    uint nan = 0;
+    for (uint j = 0; j < G; ++j) {
+      const float v = as_float(part[((ulong)r * G + j) * 2]);
+      R = v > R ? v : R;
+      nan |= part[((ulong)r * G + j) * 2 + 1];
+    }
+    float delta = dmax;
+    if (need) {
+      uint cum = 0;
+      for (uint b = 0; b < 256; ++b) {
+        cum += hist[(ulong)r * 256 + b];
+        if (cum >= need) {
+          delta = min(dmax, (float)(b + 1) * 0.25f);
+          break;
+        }
+      }
+    }
+    R_s = R;
+    d_s = delta;
+    nan_s = nan;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float R = R_s, cut = R - d_s;
+  if (g == 0 && l == 0) {
+    out[(ulong)r * 4 + 1] = as_uint(cut);
+    out[(ulong)r * 4 + 2] = nan_s;
+    out[(ulong)r * 4 + 3] = as_uint(R);
+  }
+  const ulong P0 = (ulong)rows * 4 + (ulong)rows * n_extra;
+  const uint lo = g * chunk, hi = min(lo + chunk, V);
+  for (uint i = lo + l; i < hi; i += 256) {
+    const float v = lg[(ulong)r * ld + i];
+    if (v >= cut) {
+      const uint s = atomic_inc(&out[(ulong)r * 4]);
+      if (s < cap) {
+        out[P0 + ((ulong)s * rows + r) * 2] = i;
+        out[P0 + ((ulong)s * rows + r) * 2 + 1] = as_uint(v);
+      }
+    }
+  }
+  for (uint e = g * 256 + l; e < n_extra; e += G * 256)
+    out[(ulong)rows * 4 + (ulong)r * n_extra + e] = as_uint(lg[(ulong)r * ld + (uint)extra[e]]);
+}
+
 

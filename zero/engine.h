@@ -974,6 +974,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     return !why;
   }
   const std::vector<float>& forward(const int* tokens, int n) {
+    deferred_ = false;  // (engine_compact.h: this call's head, if deferred, sets it again)
     TP_MIRROR(forward(tokens, n), TpMirror::kLogits, 0);
     if (!pp_last()) pp_out_->assign((size_t)n * hp.hce(), 0.0f);  // (a stage before the last: its rows, not logits)
     if (pos + n > ctx) throw std::runtime_error("context overflow");
@@ -1036,16 +1037,18 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       collect_profile();
       return none;
     }
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)n_logits() * 4, logits_host_.data(), 0,
-                                 nullptr, nullptr));
+    if (!skip_logits_read())  // (engine_compact.h: the caller compacts the row on the GPU instead)
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)n_logits() * 4, logits_host_.data(), 0,
+                                   nullptr, nullptr));
     collect_profile();
-    return logits_host_;
+    return host_rows(logits_host_);
   }
 
   // Prompt processing with just-in-time weights: every chunk goes through a layer before the next layer starts,
   // so each matrix is decoded once per prompt instead of once per chunk. The residual stream of all chunks lives
   // in x_all_ (x_ points at the current chunk's view).
   const std::vector<float>& forward_layer_major(const int* tokens, int n) {
+    deferred_ = false;
     ring_guard(n);  // (each layer writes the whole span: see forward)
     const int pos0 = pos, nch = (n + max_chunk - 1) / max_chunk;
     struct SegN { int& v; ~SegN() { v = 0; } } seg_n{seg_n_};  // (the experts' deep prefetch, see stream_layer)
@@ -1141,10 +1144,11 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, x_saved, 0, 0, (size_t)chunk_Mp(nch - 1) * hp.hce() * 4, 0, nullptr,
                                  nullptr));
     x_ = x_saved;
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)n_logits() * 4, logits_host_.data(), 0,
-                                 nullptr, nullptr));
+    if (!skip_logits_read())
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)n_logits() * 4, logits_host_.data(), 0,
+                                   nullptr, nullptr));
     collect_profile();
-    return logits_host_;
+    return host_rows(logits_host_);
   }
 
   // Image rows inside a token prompt (causal Qwen M-RoPE images): while set, forward() over tokens in
@@ -1169,6 +1173,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   // With rpos (3 ints per row: t, h, w) the rows get those rotary positions (Qwen M-RoPE image tokens).
   const std::vector<float>& forward_embd(const float* embd, int n, bool non_causal, bool logits,
                                          const int* rpos = nullptr) {
+    deferred_ = false;
     TP_MIRROR(forward_embd(embd, n, non_causal, logits, rpos), logits ? TpMirror::kLogits : TpMirror::kNone, 0);
     if (n <= 0 || n > max_chunk) throw std::runtime_error("forward_embd: 1..max_chunk rows");
     if (hp.ds41) throw std::runtime_error("DeepSeek-V4.1: image / audio rows are not supported yet");
@@ -1224,11 +1229,12 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     pos += n;
     if (logits) {
       head(n);
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)n_logits() * 4, logits_host_.data(), 0,
-                                   nullptr, nullptr));
+      if (!skip_logits_read())
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)n_logits() * 4, logits_host_.data(), 0,
+                                     nullptr, nullptr));
     }
     collect_profile();
-    return logits_host_;
+    return host_rows(logits_host_);
   }
 
   // Optional progress callback for long prompts: (tokens-equivalent done, total).
@@ -1918,8 +1924,11 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
           grows = w.g1rows, split = 1;
         if (!fz) w.g1srows = grows, w.g1split = split;
         const std::string split_def = split > 1 ? " -DSPLITK=" + std::to_string(split) : std::string();
+        // (the output head's argmax in its own launch, -DHEAD_AMAX: engine_compact.h head_argmax)
+        if (&w == &lm_head_ && !fz) am_head_ = split == 1 && amax_wanted();
+        const std::string am_def = &w == &lm_head_ && !fz && am_head_ ? " -DHEAD_AMAX=" + std::to_string(amax_vocab()) : std::string();
         w.g1k[fz] = kernel("decode", xe2_gemv_grf() + "-DQT=" + std::to_string(w.type) + " -DGROWS=" + std::to_string(grows) +
-                                         head_defs(w) + probe_def + split_def + (q2_fuse_ ? " -DQ2F" + q2_defs_ : std::string()) +
+                                         head_defs(w) + am_def + probe_def + split_def + (q2_fuse_ ? " -DQ2F" + q2_defs_ : std::string()) +
                                          (vk ? std::string() : xe2_gemv_pf()) + iq3t_def(w) + xe2_gv_sgn(),
                            vk ? "gemv_v" : "gemv");
       }
@@ -1948,14 +1957,17 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
         for (int r0 = 0; r0 < N; r0 += rp) {
           int n = std::min(rp, N - r0), co = c_off + r0;
           set_args(k, 0, from(w.raw, (size_t)r0 * row_bytes), n, K, tabs_, aq_, asc_, absum_, M, C, co, a);
+          if (&w == &lm_head_ && !fz) amax_args(k);  // (the pieces' rows by c_off: one slot over all of them)
           const size_t sgp = (size_t)(n + grows - 1) / grows, lp = vk ? 256 : xe2_gemv_wg(sgp);
           size_t gp = (sgp * 16 + lp - 1) / lp * lp;
           launch_bytes(gemv_bytes((uint64_t)row_bytes * n, K, n, 1, a));
           run(name, k, 1, &gp, &lp);
         }
+        if (&w == &lm_head_ && !fz) amax_done();
         return;
       }
       set_args(k, 0, w.raw, N, K, tabs_, aq_, asc_, absum_, M, C, c_off, a);
+      if (&w == &lm_head_ && !fz) amax_args(k);
       // (gemv_v stages its tables with the first 64 items of a work-group: it keeps 256)
       const size_t sgs = (size_t)(N + grows - 1) / grows * split, l1 = vk || split > 1 ? 256 : xe2_gemv_wg(sgs);  // (S sub-groups of a row group in one work-group)
       size_t g1 = (sgs * 16 + l1 - 1) / l1 * l1;
@@ -1969,6 +1981,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       } else {
         run(name, k, 1, &g1, &l1);
       }
+      if (&w == &lm_head_ && !fz) amax_done();
       return;
     }
     if (cur_T_ > 1 && cur_T_ <= 8) {
@@ -2556,6 +2569,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
 
 #include "engine_drafters.h"  // (Speculative decoding)
 #include "gemm_check.h"  // (tools/gemm_check.cpp: today's GEMM forms against CPU references at random sizes)
+#include "engine_compact.h"  // (a generated token's logits compacted on the GPU: docs/design-step-waits.md step 5)
 
  private:
 };
