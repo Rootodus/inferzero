@@ -516,6 +516,62 @@ __kernel void attn_gate_h8r(__global const float* att, __global const float* qkv
 #if defined(Q8_K4) && !defined(ATTN_XMX) && SB == 1
 #define Q8_K4_ON 1
 #endif
+// (Q8_PVI, the plan's pvi, opt-in: P . V summed in integers across tiles. A row's output is held as int sums oi with one
+// float unit un (output = oi * un): the online softmax's rescale multiplies un instead of every value, P is quantized
+// against un instead of the tile's own bound, and the DP4a adds straight into oi, so the convert and FMA a value a
+// tile are gone. A tile whose bound passes 255 * un shifts oi right (rounded) and doubles un as often as needed; after
+// 1,024 tiles (16K keys) every row shifts by one: a tile adds at most 16 x 255 x 128 a value, so the sums stay under
+// 2 x 1,024 x 522,240 = 1.07e9 (int32 room; the DP4a saturates anyway). P of a tile far below the unit has
+// fewer bits: not bit-identical, a KL check)
+#if defined(Q8_PVI) && !defined(ATTN_XMX) && SB == 1
+#define Q8_PVI_ON 1
+#define PVI_PACK(valid, sob)                                                            \
+  const float vs = (valid) ? vsc[(sob)] : 0.0f, vmt = sub_group_reduce_max(vs);         \
+  uint4 pw[HS];                                                                         \
+  _Pragma("unroll") for (int r = 0; r < HS; ++r) {                                      \
+    const float bnd = pb[r] * vmt;                                                      \
+    if (bnd > 255.0f * un[r]) {                                                         \
+      if (un[r] <= 0.0f) un[r] = bnd * (1.0f / 255.0f);                                 \
+      else {                                                                            \
+        const int k = ilogb(bnd / (255.0f * un[r])) + 1;                                \
+        if (k > 30) {                                                                   \
+          _Pragma("unroll") for (int i = 0; i < DPL; ++i) oi[r][i] = 0;                 \
+          un[r] = bnd * (1.0f / 255.0f);                                                \
+        } else {                                                                        \
+          _Pragma("unroll") for (int i = 0; i < DPL; ++i) oi[r][i] = (oi[r][i] + (1 << (k - 1))) >> k; \
+          un[r] = ldexp(un[r], k);                                                      \
+        }                                                                               \
+      }                                                                                 \
+    }                                                                                   \
+  }                                                                                     \
+  {                                                                                     \
+    float umv = 1.0f;                                                                   \
+    _Pragma("unroll") for (int r = 0; r < HS; ++r) umv = lane == r ? un[r] : umv;       \
+    const float invu = umv > 0.0f ? 1.0f / umv : 0.0f;                                  \
+    _Pragma("unroll") for (int r = 0; r < HS; ++r)                                      \
+      pw[r] = tile_pack_p(min(convert_int_rte(pk[r] * vs * sub_group_broadcast(invu, r)), 255)); \
+  }
+#define PVI_DIM(vt, i)                                                                  \
+  {                                                                                     \
+    const uint4 v = vt[16 * (i) + lane];                                                \
+    _Pragma("unroll") for (int r = 0; r < HS; ++r) oi[r][i] = TILE_PDOT_ACC(pw[r].x, v.x, oi[r][i]); \
+    _Pragma("unroll") for (int r = 0; r < HS; ++r) oi[r][i] = TILE_PDOT_ACC(pw[r].y, v.y, oi[r][i]); \
+    _Pragma("unroll") for (int r = 0; r < HS; ++r) oi[r][i] = TILE_PDOT_ACC(pw[r].z, v.z, oi[r][i]); \
+    _Pragma("unroll") for (int r = 0; r < HS; ++r) oi[r][i] = TILE_PDOT_ACC(pw[r].w, v.w, oi[r][i]); \
+  }
+#define PVI_TILE(vt, sob, valid)                                                        \
+  {                                                                                     \
+    if (++pvi_n == 1024) {                                                              \
+      pvi_n = 0;                                                                        \
+      _Pragma("unroll") for (int r = 0; r < HS; ++r) {                                  \
+        _Pragma("unroll") for (int i = 0; i < DPL; ++i) oi[r][i] = (oi[r][i] + 1) >> 1; \
+        un[r] *= 2.0f;                                                                  \
+      }                                                                                 \
+    }                                                                                   \
+    PVI_PACK(valid, sob)                                                                \
+    _Pragma("unroll") for (int i = 0; i < DPL; ++i) PVI_DIM(vt, i)                      \
+  }
+#endif
 #if (2 * BLK_U) % (16 * NSP * TPW) == 0
 #define ATTN_Q8_FITS 1
 #endif
@@ -552,14 +608,26 @@ __kernel void attn_q8(__global const char* qi, __global const float* qsc, __glob
 #ifdef ATTN_XMX  // (the integer sums on XMX, bit-identical: zero/kernels/attn_x.cl, placed in front of this source)
   QK_PREP_X
 #endif
-  float o[HS][DPL], mx[HS], lp[HS];
+#ifdef Q8_PVI_ON
+  int oi[HS][DPL], pvi_n = 0;
+  float un[HS];
+#else
+  float o[HS][DPL];
+#endif
+  float mx[HS], lp[HS];
   float pk[HS], pb[HS], sacc[HS];
 #pragma unroll
   for (int r = 0; r < HS; ++r) {
     mx[r] = -INFINITY;
     lp[r] = 0.0f;
+#ifdef Q8_PVI_ON
+    un[r] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) oi[r][i] = 0;
+#else
 #pragma unroll
     for (int i = 0; i < DPL; ++i) o[r][i] = 0.0f;
+#endif
   }
 
   const int nbc = cap / 16;                       // blocks in the cache
@@ -626,7 +694,22 @@ __kernel void attn_q8(__global const char* qi, __global const float* qsc, __glob
 #pragma unroll
     for (int r = 0; r < HS; ++r) {
       const float sv = valid ? sacc[r] : -INFINITY;
+#ifdef Q8_PVI_ON  // (TILE_SM_STEP's operations, the rescale on the row's unit instead of its values)
+      {
+        const float tm_ = sub_group_reduce_max(sv);
+        if (tm_ > mx[r]) {
+          const float corr_ = TILE_EXP2(mx[r] - tm_);
+          lp[r] *= corr_;
+          un[r] *= corr_;
+          mx[r] = tm_;
+        }
+        pk[r] = valid ? TILE_EXP2(sv - mx[r]) : 0.0f;
+        lp[r] += pk[r];
+        pb[r] = TILE_EXP2(tm_ - mx[r]);
+      }
+#else
       SOFTMAX_TILE(r, sv, valid)
+#endif
     }
 #else
 #pragma unroll
@@ -635,6 +718,8 @@ __kernel void attn_q8(__global const char* qi, __global const float* qsc, __glob
 #ifndef ABL_NOPV
 #ifdef ATTN_XMX
     PV_TILE_X(Vt, sob, valid)
+#elif defined(Q8_PVI_ON)
+    PVI_TILE(Vt, sob, valid)
 #else
     PV_TILE(Vt, sob, valid)
 #endif
@@ -649,8 +734,14 @@ __kernel void attn_q8(__global const char* qi, __global const float* qsc, __glob
       // (a QSA row whose selected blocks hold none of its keys skips every tile: 0, not 0 * inf; audit 2026-11-18)
       const float lsum = sub_group_reduce_add(lp[r]), inv = lsum > 0.0f ? 1.0f / lsum : 0.0f;
       __global float* dst = out + ((size_t)m * nh + h0 + r) * HD + lane;
+#ifdef Q8_PVI_ON
+      const float s = un[r] * inv;
+#pragma unroll
+      for (int i = 0; i < DPL; ++i) dst[16 * i] = (float)oi[r][i] * s;
+#else
 #pragma unroll
       for (int i = 0; i < DPL; ++i) dst[16 * i] = o[r][i] * inv;
+#endif
     }
   }
 }

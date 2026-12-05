@@ -53,7 +53,8 @@ void attn_wg_drop(const char* key, const char* kern, int lsz, uint32_t limit) co
 // A tpw whose work-group the built kernel cannot take goes back to the default, 32 / nsp (512 work-items)
 // (the plan's k4, K's tile read as uint4, joins the options of the Qwen routes only: Gemma's attn_q8 builds as before)
 template <class F> cl_kernel attn_q8_kernel(F opts0) {
-  const std::string k4 = !hp.gemma && attn_plan().k4 ? " -DQ8_K4" : "";
+  const std::string k4 = std::string(!hp.gemma && attn_plan().k4 ? " -DQ8_K4" : "") +
+                         (!hp.gemma && attn_plan().pvi ? " -DQ8_PVI" : "");
   auto opts = [&](int tpw) { return opts0(tpw) + k4; };
   cl_kernel k = kernel("ops", opts(attn_tpw()), "attn_q8");
   if (hp.gemma) return k;
