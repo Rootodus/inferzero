@@ -62,6 +62,16 @@ inline uint4 tile_pack_p(int q) {
   return (uint4)(intel_sub_group_shuffle(x, 0), intel_sub_group_shuffle(x, 4), intel_sub_group_shuffle(x, 8),
                  intel_sub_group_shuffle(x, 12));
 }
+// The same for a 32-key tile in a 32-lane sub-group (lane = key): keys 0..15 in lo, 16..31 in hi (attn_q8w)
+inline void tile_pack_p32(int q, uint4* lo, uint4* hi) {
+  uint x = (uint)(q & 0xFF) << (8 * (get_sub_group_local_id() & 3));
+  x |= intel_sub_group_shuffle_xor(x, 1);
+  x |= intel_sub_group_shuffle_xor(x, 2);
+  *lo = (uint4)(intel_sub_group_shuffle(x, 0), intel_sub_group_shuffle(x, 4), intel_sub_group_shuffle(x, 8),
+                intel_sub_group_shuffle(x, 12));
+  *hi = (uint4)(intel_sub_group_shuffle(x, 16), intel_sub_group_shuffle(x, 20), intel_sub_group_shuffle(x, 24),
+                intel_sub_group_shuffle(x, 28));
+}
 // P x this key's V scale quantized against the row's bound pm (tile max weight x the tile's largest V scale), packed
 inline uint4 tile_p_quant(float pk, float vs, float pm) {
   return tile_pack_p(convert_int_rte(pk * vs * (pm > 0.0f ? TILE_PQMAX / pm : 0.0f)));

@@ -370,7 +370,7 @@
         zlog::eprintf("inferzero: prompt attention on XMX%s (bit-identical to attn_q8, checked)\n",
                 attn_xemu() ? " (DPAS emulated: tests)" : "");
     }
-    if (it->second) k_attn_q8_ = kernel("attnx", attnx_defs(), "attn_q8");
+    if (it->second) k_attn_q8_ = kernel("attnx", attnx_defs(), "attn_q8"), attn_q8_s32_ = false;  // (16 lanes again)
     attn_q8x_on_ = it->second;  // (the route's name in ARC_GEMM_PLAN's line: zero/gemm/strategies/attn.h)
   }
   bool attnx_check() {
@@ -520,7 +520,7 @@
   // head and its q heads, two cases (40 tokens at 0 over a 48-slot cache; 45 tokens at 27 over 80 slots: a partial span,
   // the causal edge inside a span, earlier keys). Returns the largest difference over the largest output value, or -1
   double attnfx_check() {
-    const int hpg = hp.n_head / hp.n_head_kv, hd = hp.qwen3 ? hp.head_dim : 256, nh = hpg, tpw = attn_tpw(), lsz = attn_lsz();
+    const int hpg = hp.n_head / hp.n_head_kv, hd = hp.qwen3 ? hp.head_dim : 256, nh = hpg;
     const double tol = 2e-2;
     uint32_t seed = 4247;
     auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return seed; };
@@ -550,8 +550,9 @@
           cl_kernel k = x == 0 ? k_attn_q8_ : kernel(attnfx_which(), attnfx_defs(), attnfx_name());
           int cx = c.cap, nn = nh, p0 = c.p0, mm = c.M, win = 0, nlo = -1, nhi = -1;
           set_args(k, 0, bq, bqs, bk, bks, bv, bvs, cx, nn, p0, mm, bo, win, nlo, nhi);
-          size_t gws[2] = {(size_t)(c.M + tpw - 1) / tpw * lsz, 1}, lws[2] = {(size_t)lsz, 1};
-          if (x == 1) attnfx_grid(c.M, 1, gws, lws);
+          size_t gws[2], lws[2];
+          if (x == 0) attn_q8_grid(c.M, 1, gws, lws);  // (k_attn_q8_ may be attn_q8w: the plan's s32)
+          else attnfx_grid(c.M, 1, gws, lws);
           run("attnfx_check", k, 2, gws, lws);
           res[x].resize(out.size());
           CL_CHECK(clEnqueueReadBuffer(cl_.queue, bo, CL_TRUE, 0, res[x].size() * 4, res[x].data(), 0, nullptr, nullptr));

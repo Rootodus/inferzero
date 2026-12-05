@@ -60,7 +60,7 @@
              (hp.qwen3 ? " -DHD=" + std::to_string(hp.head_dim) : std::string());
     };
     // (a hand-set tpw past the driver's limit for the built kernel goes back to the default here: zero/gemm/strategies/attn.h)
-    k_attn_q8_ = attn_q8_kernel(att);
+    k_attn_q8_ = attn_q8_kernel(att, true);  // (the plan's s32: attn_q8w, the 32-lane form)
     attn_q8_defs_ = att(attn_tpw());  // (attnx_init builds the XMX form with the same options: zero/xe2/engine_xe2.h)
     k_attn_comb_ = kernel("ops", "", "attn_combine");
     k_mtp_concat_ = kernel("ops", "", "mtp_concat");

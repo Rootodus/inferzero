@@ -364,6 +364,33 @@ int main() {
       }
     }
   }
+  // s32 (attn_q8w, 32 lanes): off by default everywhere; s32=1 on the kinds with 64-byte registers (Xe2, Xe3, a Max)
+  // where the work-group, 32 x nsp x tpw / 2, divides 4 x hd; s32=2 on any kind; Gemma and 64-dim heads never; the
+  // 16-lane values (hs, nsp, tpw) unchanged
+  for (const Hw& hw : hws) {
+    const gemm::Kind kd = gemm::kind_of(hw.id, hw.igpu, hw.xehpc, hw.sg8);
+    const bool grf64 = kd == gemm::Kind::Xe2LPG || kd == gemm::Kind::Xe3LPG || kd == gemm::Kind::Xe2HPG || kd == gemm::Kind::XeHPC;
+    for (int hpg : {8, 4, 6})
+      for (int hd : {256, 128, 64})
+        for (int g : {0, 1})
+          for (int v = -1; v <= 2; ++v) {
+            gemm::AttnIn in;
+            in.kind = kd, in.hpg = hpg, in.hd = hd, in.fx_hd = hd, in.integrated = hw.igpu, in.gemma = g;
+            Sw s;
+            static const char* const vals[] = {"s32=0", "s32=1", "s32=2"};
+            if (v >= 0) s.plan = vals[v];
+            std::string notes;
+            const gemm::AttnPlan p = gemm::plan_attention(in, env_of(s), &notes), d = gemm::plan_attention(in, env_of(Sw{}));
+            const int lsz = 32 * p.nsp * p.tpw_s32();
+            const bool on = v >= 1 && !g && hd % 128 == 0 && lsz <= 512 && (4 * hd) % lsz == 0 && (grf64 || v == 2);
+            const bool noted = notes.find("s32=1 left out") != std::string::npos;
+            check(p.s32 == on && (v >= 1 && !on ? noted : notes.empty()) && p.hs == d.hs && p.tpw == d.tpw &&
+                      (!on || gemm::attn_plan_text(p, gemm::AttnRoute::Q8).find("s32 1") != std::string::npos),
+                  std::string("s32 on ") + hw.what + ", " + std::to_string(hpg) + " q heads, hd " + std::to_string(hd) +
+                      (g ? " (Gemma)" : "") + (v < 0 ? " by default" : ", s32=" + std::to_string(v)) + ": " + (on ? "on" : "off") +
+                      " (notes: " + notes + ")");
+          }
+  }
   printf("%d cases, %d failed\n", cases, fails);
   if (fails == 0) printf("ALL OK\n");
   return fails ? 1 : 0;

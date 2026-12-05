@@ -122,6 +122,11 @@ struct AttnPlan {
   int hs = 1, nsp = 1, tpw = 32;
   // attn_q8 on DP4a (the Qwen routes, the QSA form included): K's SLM tile read as uint4 (-DQ8_K4, bit for bit)
   bool k4 = false;
+  // attn_q8 in 32-lane sub-groups, 32-key tiles (attn_q8w, -DQ8_S32; Xe3's iGPUs): the plain prompt chunks' DP4a route
+  // only (not the QSA form, not XMX), at tpw / 2 tokens a work-group, the same work-items. Not bit for bit with attn_q8
+  // (the softmax goes by 32 keys): opt-in, KL-checked
+  bool s32 = false;
+  int tpw_s32() const { return tpw / 2 > 0 ? tpw / 2 : 1; }
   // attn_ps for chunks ending past ps_from; pns 0: never
   int ps_pns = 0, ps_phg = 0, ps_ptt = 0, ps_tpw = 0, ps_from = 0;
   // attn_fx: -1 the kind's default (fx_kind, an iGPU only where XMX passed its checks), 0 off, 1 on
@@ -181,10 +186,10 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
     bool set = false;
     int v = 0;
   };
-  Kv hs, tpw, k4, pns, phg, ptt, ptpw, from, nt, nh, pf, pfd, grf, qre, gq, dsg, dsmax, dgrf, kw8, ds, dslen, dsfrom;
+  Kv hs, tpw, k4, s32, pns, phg, ptt, ptpw, from, nt, nh, pf, pfd, grf, qre, gq, dsg, dsmax, dgrf, kw8, ds, dslen, dsfrom;
   {
     const struct { const char* n; Kv* kv; } keys[] = {
-        {"hs", &hs},   {"tpw", &tpw},   {"k4", &k4},     {"pns", &pns},   {"phg", &phg},   {"ptt", &ptt},     {"ptpw", &ptpw},
+        {"hs", &hs},   {"tpw", &tpw},   {"k4", &k4},     {"s32", &s32},   {"pns", &pns},   {"phg", &phg},   {"ptt", &ptt},     {"ptpw", &ptpw},
         {"from", &from}, {"nt", &nt},   {"nh", &nh},     {"pf", &pf},     {"pfd", &pfd},     {"grf", &grf},
         {"qre", &qre}, {"gq", &gq},     {"dsg", &dsg},   {"dsmax", &dsmax}, {"dgrf", &dgrf}, {"kw8", &kw8},
         {"ds", &ds},   {"dslen", &dslen}, {"dsfrom", &dsfrom}};
@@ -241,6 +246,21 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
   if (p.k4 && p.hs < 4) {
     if (k4.set) note("k4=1 left out: " + std::to_string(p.hs) + " q heads a sub-group (the K4 form needs 4 or more)");
     p.k4 = false;
+  }
+  // (s32: SB 1 and whole 128-dim chunks (attn_q8w's q words a lane), and its work-group, 32 x nsp x tpw / 2, inside a
+  //  key block's words, 4 x hd, so each work-item fetches whole blocks. The kinds with 64-byte registers only (Xe2,
+  //  Xe3, a Max): on 32-byte ones (Xe-LP / Xe-LPG / Alchemist) ocloc 26.40 builds it as two 16-lane halves and spills
+  //  1.9-5 KB; s32=2 builds it there anyway, for correctness tests on such a GPU)
+  if (s32.set && s32.v) {
+    const int lsz = 32 * p.nsp * p.tpw_s32();
+    const bool grf64 = in.kind == Kind::Xe2LPG || in.kind == Kind::Xe3LPG || in.kind == Kind::Xe2HPG || in.kind == Kind::XeHPC;
+    if (in.gemma) note("s32=1 left out: Gemma's attention keeps attn_q8");
+    else if (!grf64 && s32.v != 2) note(std::string("s32=1 left out: GPU kind ") + kind_name(in.kind) + " has 32-byte registers (it spills there; s32=2 forces it, tests only)");
+    else if (in.fx_hd % 128) note("s32=1 left out: " + std::to_string(in.fx_hd) + " head dims (a multiple of 128 needed)");
+    else if (lsz > kAttnWg256 || (4 * in.fx_hd) % lsz)
+      note("s32=1 left out: its work-group, 32 x " + std::to_string(p.nsp) + " x " + std::to_string(p.tpw_s32()) +
+           ", must divide " + std::to_string(4 * in.fx_hd) + " and be at most " + std::to_string(kAttnWg256));
+    else p.s32 = true;
   }
 
   // ---- attn_ps (Qwen, 256 dims): the kind's values, ARC_QWEN_PS, then the keys; checked as qwen_ps did
@@ -357,7 +377,10 @@ inline std::string attn_plan_text(const AttnPlan& p, AttnRoute r) {
   char b[200];
   switch (r) {
     case AttnRoute::Q8:
-      snprintf(b, sizeof b, "hs %d nsp %d tpw %d (work-group %d) k4 %d", p.hs, p.nsp, p.tpw, 16 * p.nsp * p.tpw, p.k4 ? 1 : 0);
+      if (p.s32)
+        snprintf(b, sizeof b, "hs %d nsp %d tpw %d (work-group %d) s32 1", p.hs, p.nsp, p.tpw_s32(), 32 * p.nsp * p.tpw_s32());
+      else
+        snprintf(b, sizeof b, "hs %d nsp %d tpw %d (work-group %d) k4 %d", p.hs, p.nsp, p.tpw, 16 * p.nsp * p.tpw, p.k4 ? 1 : 0);
       break;
     case AttnRoute::Q8x:
       snprintf(b, sizeof b, "hs %d nsp %d tpw %d (work-group %d)", p.hs, p.nsp, p.tpw, 16 * p.nsp * p.tpw);

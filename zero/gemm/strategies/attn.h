@@ -52,7 +52,29 @@ void attn_wg_drop(const char* key, const char* kern, int lsz, uint32_t limit) co
 // attn_q8 (and its sparse masks' form) built with the plan's tokens a work-group: opts(tpw) gives its build options.
 // A tpw whose work-group the built kernel cannot take goes back to the default, 32 / nsp (512 work-items)
 // (the plan's k4, K's tile read as uint4, joins the options of the Qwen routes only: Gemma's attn_q8 builds as before)
-template <class F> cl_kernel attn_q8_kernel(F opts0) {
+// (wide: the plain prompt chunks' kernel, where the plan's s32 builds attn_q8w, the 32-lane form, instead; its build
+//  or work-group refused, s32 goes back to off with one line and attn_q8 is built)
+bool attn_q8_s32_ = false;  // (k_attn_q8_ is attn_q8w: its launch takes 32 x nsp x tpw_s32 work-items)
+// k_attn_q8_'s launch over M rows and nkv kv heads (attn_q8, its XMX form, or attn_q8w)
+void attn_q8_grid(int M, int nkv, size_t gws[2], size_t lws[2]) const {
+  const int tpw = attn_q8_s32_ ? attn_plan().tpw_s32() : attn_tpw();
+  const int lsz = attn_q8_s32_ ? 32 * attn_nsp() * tpw : attn_lsz();
+  gws[0] = (size_t)(M + tpw - 1) / tpw * lsz, gws[1] = (size_t)nkv, lws[0] = (size_t)lsz, lws[1] = 1;
+}
+template <class F> cl_kernel attn_q8_kernel(F opts0, bool wide = false) {
+  if (wide) attn_q8_s32_ = false;
+  if (wide && !hp.gemma && attn_plan().s32) {
+    const int tw = attn_plan().tpw_s32(), lsz = 32 * attn_nsp() * tw;
+    try {
+      cl_kernel k = kernel("ops", opts0(tw) + " -DQ8_S32", "attn_q8w");
+      uint32_t lim = 0;
+      if (k && kernel_group_fits(k, (uint32_t)lsz, &lim)) return attn_q8_s32_ = true, k;
+      attn_wg_drop("s32=1", "attn_q8w", lsz, lim);
+    } catch (const std::exception& e) {
+      zlog::eprintf("inferzero: ARC_ATTN_PLAN: s32=1 left out: attn_q8w did not build (%s)\n", e.what());
+    }
+    attn_plan_.s32 = false;
+  }
   const std::string k4 = !hp.gemma && attn_plan().k4 ? " -DQ8_K4" : "";
   auto opts = [&](int tpw) { return opts0(tpw) + k4; };
   cl_kernel k = kernel("ops", opts(attn_tpw()), "attn_q8");

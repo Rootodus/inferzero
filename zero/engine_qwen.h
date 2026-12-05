@@ -504,8 +504,8 @@
       int p0 = pos, cx = ctx;
       int win = 0, nlo = -1, nhi = -1;
       set_args(k_attn_q8_, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nh, p0, T, o_, win, nlo, nhi);
-      const int tpw = attn_tpw(), lsz = attn_lsz();
-      size_t gws[2] = {(size_t)(T + tpw - 1) / tpw * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
+      size_t gws[2], lws[2];
+      attn_q8_grid(T, nkv, gws, lws);  // (attn_q8w's 32-lane work-group under the plan's s32)
       launch_bytes(attn_bytes(nkv, hd, pos + T, T, nh, 0));
       run("attention", k_attn_q8_, 2, gws, lws);
     } else {

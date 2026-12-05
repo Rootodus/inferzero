@@ -671,6 +671,181 @@ __kernel void attn_q8(__global const char* qi, __global const float* qsc, __glob
 }
 #endif  // ATTN_Q8_FITS
 
+// attn_q8w: attn_q8 in 32-lane sub-groups (-DQ8_S32, the attention plan's s32; for Xe3's iGPUs, Panther Lake, whose
+// non-DPAS kernels run 32 lanes wide). A tile is 32 keys, two of the cache's 16-key blocks, one key a lane in QK and
+// the softmax, one head dim a lane in P . V (dims 32 i + lane): a lane holds half the q words and output dims of
+// attn_q8's, which is SIMD32's register file a lane. The same steps as attn_q8 (DP4a scores, the online softmax, P
+// quantized to 8 bits against one bound a tile and dotted with V's bytes); the softmax's steps and P's bound go by 32
+// keys instead of 16, so not bit for bit with attn_q8 (a KL check). One SLM buffer [K block 0 | K block 1 | V block 0
+// | V block 1], the next pair fetched into registers while this one is used. Qwen routes only: SB 1, HD a multiple
+// of 128, no XMX, no sparse masks. grid (ceil(M / TPW) * 32 * NSP * TPW, nkv), local (32 * NSP * TPW, 1).
+#if defined(Q8_S32) && SB == 1 && HD % 128 == 0 && !defined(ATTN_XMX) && !defined(QSA) && \
+    BLK_U % (32 * NSP * TPW) == 0
+#define W_KC (HD / 128)  // q words a lane, a head
+#define W_DPL (HD / 32)  // output dims a lane, a head
+#define W_LSZ (32 * NSP * TPW)
+#define W_NL (4 * BLK_U / W_LSZ)  // tile words a work-item fetches
+#define W_JB (BLK_U / W_LSZ)      // of them, a block's
+#if HS >= 4
+#define W_ODD acc
+#else
+#define W_ODD acc1
+#endif
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void attn_q8w(__global const char* qi, __global const float* qsc, __global const uint* kq,
+                       __global const float* ksc, __global const uint4* vq, __global const float* vsc, int cap,
+                       int nh, int pos0, int M_valid, __global float* out, int win, int nc_lo, int nc_hi) {
+  __local uint tile[4 * BLK_U];
+  const int lid = get_local_id(0), sg = lid / 32, lane = lid % 32;
+  const int tl = sg / NSP, hh = sg % NSP, g = get_group_id(1);
+  const int m = get_group_id(0) * TPW + tl;
+  const bool active = m < M_valid;
+  const int pos = pos0 + m, h0 = g * HPG + hh * HS;
+  const int first = pos0 + (int)get_group_id(0) * TPW;
+  const int last = pos0 + min(M_valid - 1, (int)get_group_id(0) * TPW + TPW - 1);
+  const int lo = win > 0 ? pos - win + 1 : 0;
+  const int hi = (pos >= nc_lo && pos <= nc_hi) ? nc_hi : pos;
+
+  uint qw[HS][W_KC];
+  float qs[HS];
+#pragma unroll
+  for (int r = 0; r < HS; ++r) {
+    __global const uint* qp = (__global const uint*)(qi + ((size_t)(active ? m : 0) * nh + h0 + r) * HD);
+#pragma unroll
+    for (int c = 0; c < W_KC; ++c) qw[r][c] = active ? qp[c * 32 + lane] : 0u;
+    qs[r] = active ? qsc[(size_t)m * nh + h0 + r] * M_LOG2E_F : 0.0f;
+  }
+  float o[HS][W_DPL], mx[HS], lp[HS];
+  float pk[HS], pb[HS], sacc[HS];
+#pragma unroll
+  for (int r = 0; r < HS; ++r) {
+    mx[r] = -INFINITY;
+    lp[r] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < W_DPL; ++i) o[r][i] = 0.0f;
+  }
+
+  const int nbc = cap / 16;
+  const size_t blk0 = (size_t)g * nbc;
+  const int last_hi = (nc_hi >= 0 && first <= nc_hi && last >= nc_lo) ? max(last, nc_hi) : last;
+  // (tiles start at even blocks; a block outside the window or past the last key is masked by `valid`)
+  const int b_first = (win > 0 ? max(0, first - win + 1) / 16 : 0) & ~1, b_last = last_hi / 16;
+  __global const uint* kqg = kq + blk0 * BLK_U + lid;
+  __global const uint* vqg = (__global const uint*)vq + blk0 * BLK_U + lid;
+  ksc += blk0 * 16 + (lane & 15);  // (this lane's key in its block; the block's offset each tile)
+  vsc += blk0 * 16 + (lane & 15);
+  uint rk[W_NL];
+  int bc = b_first % nbc;  // (the tile's first block in the cache, carried by the loop)
+  {
+    const int bc1 = bc + 1 == nbc ? 0 : bc + 1;
+#pragma unroll
+    for (int j = 0; j < W_NL; ++j) {
+      const int part = j / W_JB, off = (j % W_JB) * W_LSZ;
+      rk[j] = (part & 2 ? vqg : kqg)[(part & 1 ? bc1 : bc) * BLK_U + off];
+    }
+  }
+  for (int b = b_first; b <= b_last; b += 2) {
+    const int t0 = b * 16;
+    const int bc1 = bc + 1 == nbc ? 0 : bc + 1;
+    if (b > b_first) barrier(CLK_LOCAL_MEM_FENCE);  // everyone is done with the previous tile
+#pragma unroll
+    for (int j = 0; j < W_NL; ++j) tile[lid + j * W_LSZ] = rk[j];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int bn = bc + 2;
+    bn -= bn >= nbc ? nbc : 0;
+    bn -= bn >= nbc ? nbc : 0;  // (one block in the cache: 2 -> 1 -> 0)
+    if (b + 2 <= b_last) {
+      const int bn1 = bn + 1 == nbc ? 0 : bn + 1;
+#pragma unroll
+      for (int j = 0; j < W_NL; ++j) {
+        const int part = j / W_JB, off = (j % W_JB) * W_LSZ;
+        rk[j] = (part & 2 ? vqg : kqg)[(part & 1 ? bn1 : bn) * BLK_U + off];
+      }
+    }
+    const int sb = (lane < 16 ? bc : bc1) * 16;  // this lane's key's scale
+    bc = bn;
+    if (!active || t0 > hi || t0 + 31 < lo) continue;
+    const int key = t0 + lane;
+    const bool valid = key <= hi && key >= lo;
+    // ---- QK: lane = key (its block lane / 16, its slot lane % 16); K's words [word][key] in each block
+    {
+      __local const uint* KL = tile + (lane >> 4) * BLK_U + (lane & 15);
+      int acc[HS], acc1[HS];
+#pragma unroll
+      for (int r = 0; r < HS; ++r) acc[r] = acc1[r] = 0;
+#pragma unroll
+      for (int c = 0; c < W_KC; ++c)
+#pragma unroll
+        for (int w = 0; w < 32; w += 2) {
+          const uint k0 = KL[(c * 32 + w) * 16], k1 = KL[(c * 32 + w + 1) * 16];
+#pragma unroll
+          for (int r = 0; r < HS; ++r) acc[r] += dot_4x8packed_ss_int(intel_sub_group_shuffle(qw[r][c], w), k0);
+#pragma unroll
+          for (int r = 0; r < HS; ++r) W_ODD[r] += dot_4x8packed_ss_int(intel_sub_group_shuffle(qw[r][c], w + 1), k1);
+        }
+      const float ks = ksc[sb];
+#pragma unroll
+      for (int r = 0; r < HS; ++r) sacc[r] = (float)(acc[r] + acc1[r]) * qs[r] * ks;
+    }
+#pragma unroll
+    for (int r = 0; r < HS; ++r) {
+      const float sv = valid ? sacc[r] : -INFINITY;
+      TILE_SM_STEP(mx[r], lp[r], o[r], W_DPL, pk[r], pb[r], sv, valid)
+    }
+    // ---- P . V: P packed for the tile's 32 keys against one bound (pb x the tile's largest V scale); lane = dim
+    {
+      const float vs_ = vsc[sb];
+      const float vs = valid ? vs_ : 0.0f, vmt = sub_group_reduce_max(vs);
+      uint4 plo[HS], phi[HS];
+      float ps[HS];
+      float pmv = 0.0f;
+#pragma unroll
+      for (int r = 0; r < HS; ++r) pmv = lane == r ? pb[r] * vmt : pmv;
+      const float invv = pmv > 0x1p-100f ? native_divide(TILE_PQMAX, pmv) : 0.0f;
+#pragma unroll
+      for (int r = 0; r < HS; ++r) {
+        tile_pack_p32(convert_int_rte(pk[r] * vs * sub_group_broadcast(invv, r)), &plo[r], &phi[r]);
+        ps[r] = sub_group_broadcast(pmv, r) * (1.0f / TILE_PQMAX);
+      }
+      __local const uint4* V0 = (__local const uint4*)(tile + 2 * BLK_U) + lane;
+      __local const uint4* V1 = V0 + HD;
+#pragma unroll
+      for (int i = 0; i < W_DPL; ++i) {
+        const uint4 v0 = V0[32 * i], v1 = V1[32 * i];
+        int a[HS];
+#pragma unroll
+        for (int r = 0; r < HS; ++r) a[r] = TILE_PDOT(plo[r].x, v0.x);
+#pragma unroll
+        for (int r = 0; r < HS; ++r) a[r] = TILE_PDOT_ACC(plo[r].y, v0.y, a[r]);
+#pragma unroll
+        for (int r = 0; r < HS; ++r) a[r] = TILE_PDOT_ACC(plo[r].z, v0.z, a[r]);
+#pragma unroll
+        for (int r = 0; r < HS; ++r) a[r] = TILE_PDOT_ACC(plo[r].w, v0.w, a[r]);
+#pragma unroll
+        for (int r = 0; r < HS; ++r) a[r] = TILE_PDOT_ACC(phi[r].x, v1.x, a[r]);
+#pragma unroll
+        for (int r = 0; r < HS; ++r) a[r] = TILE_PDOT_ACC(phi[r].y, v1.y, a[r]);
+#pragma unroll
+        for (int r = 0; r < HS; ++r) a[r] = TILE_PDOT_ACC(phi[r].z, v1.z, a[r]);
+#pragma unroll
+        for (int r = 0; r < HS; ++r) a[r] = TILE_PDOT_ACC(phi[r].w, v1.w, a[r]);
+#pragma unroll
+        for (int r = 0; r < HS; ++r) o[r][i] = fma((float)a[r], ps[r], o[r][i]);
+      }
+    }
+  }
+  if (active) {
+#pragma unroll
+    for (int r = 0; r < HS; ++r) {
+      const float lsum = sub_group_reduce_add(lp[r]), inv = lsum > 0.0f ? 1.0f / lsum : 0.0f;
+      __global float* dst = out + ((size_t)m * nh + h0 + r) * HD + lane;
+#pragma unroll
+      for (int i = 0; i < W_DPL; ++i) dst[32 * i] = o[r][i] * inv;
+    }
+  }
+}
+#endif  // Q8_S32
+
 // Prefill attention for long prompts with the head dims split over sub-groups. As attn_q8, a work-group covers TPW
 // consecutive tokens of one kv head and shares every 16-key K/V tile through SLM; but a sub-group owns PTT tokens x
 // PHG q heads (PRH rows) and only PDS = HD/PNS of the dims. It reads only its slice of each tile and holds q and the
