@@ -122,6 +122,9 @@
 #if defined(W8_TP8) && SC32 && TM >= 16
 // (-DW8_TP8: Xe-LP, the 32-byte-register kind with no 256-register mode: TP 16 spilled 3,008 / 13,408 bytes a thread)
 #define TP 8
+#elif defined(W8_TP4) && !SC32
+// (-DW8_TP4: the SC32=0 layout (Q6_K) at 4 tokens a step: Xe-LP QTYPE 100 spilled 13,408 bytes a thread at TP 8)
+#define TP 4
 #else
 #define TP (SC32 && TM >= 16 ? 16 : 8)  // 27B prompt GEMM, IQ3: TP 16 +3-7 % vs one token at a time; 8 for 4 scales (16 spills)
 #endif
