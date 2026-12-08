@@ -197,7 +197,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   const KindEntry& e = kind_entry(k);
   GpuDefaults d;
   d.gemv_rules = e.discrete && e.lanes16 && dpas;
-  d.gemv_pf = d.gemv_rules ? (moe ? 2 : 1) : 0;
+  d.gemv_pf = d.gemv_rules ? (moe ? 2 : 1) : (k == Kind::XeLP ? 1 : 0);  // (Xe-LP: DB mode too, +12% decode on the laptop, #76)
   d.gemv_wave = d.gemv_rules;
   // (1: by type unless ARC_GEMV_WAVE is set, on the cards with the GEMV rules; -1: by type always, DPAS or not, the
   //  wave forced or not, as xehpc_on was)
