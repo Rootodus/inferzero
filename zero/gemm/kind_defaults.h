@@ -220,7 +220,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  unmeasured)
   d.moe_q2_gemm = k == Kind::XeLPG;
 
-  d.w8sb_unroll = e.lanes16;
+  d.w8sb_unroll = e.lanes16 || k == Kind::XeLP;  // (Xe-LP too: the unrolled requantization loops are faster on this driver, 620 -> 382 ms, spills the same)
   d.w8sb_q4k256 = e.lanes16 && k != Kind::Xe3LPG;
 
   d.moe_small256 = k == Kind::XeLPGPlus || k == Kind::XeHPG;
