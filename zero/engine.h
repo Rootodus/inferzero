@@ -1693,7 +1693,9 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
                                      (getenv("ARC_G4_ONE") && atoi(getenv("ARC_G4_ONE")) != 0));
     // (Qwen3 dense, Qwen3-ASR: two passes too. 72-token prompt against f32: one pass KL 0.0064 prompt / 0.0093 decode,
     //  two passes < 0.00001; 2048-token prompt 1376 -> 901 tok/s, generation 24.5 -> 22.2 tok/s. ARC_Q3_Q2=0: one pass)
-    const bool q3_one = getenv("ARC_Q3_Q2") && atoi(getenv("ARC_Q3_Q2")) == 0;
+    // (Mellum 2.1: standard MoE weights (Q4_K / Q5_0 / Q8_0 / Q6_K), one pass; unlike Qwen3-ASR's audio-specific
+    //  two-pass layout, its one-pass kernels handle them fine. 2026-12-09)
+    const bool q3_one = (getenv("ARC_Q3_Q2") && atoi(getenv("ARC_Q3_Q2")) == 0) || hp.mellum;
     q2mm_ = (q2_ && !g4_one) || (hp.hc && getenv("ARC_FN_Q2") && atoi(getenv("ARC_FN_Q2")) > 0) || (hp.qwen3 && !q3_one);
     g4_att8_ = q2_ && hp.gemma && hp.n_ple > 0 && !(getenv("ARC_G4_ATT8") && atoi(getenv("ARC_G4_ATT8")) == 0);
     if (!q2mm_) return;

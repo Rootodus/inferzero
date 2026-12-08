@@ -66,12 +66,16 @@
       gu = rgu_gu_;
     } else if (fused) {
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
-      linear("gemm_gate_sh", L.gate_sh, Mp, big_, Fs, 0, 0, true);
-      linear("gemm_up_sh", L.up_sh, Mp, big_, Fs, 0, 2, true);
+      if (Fs > 0) {
+        linear("gemm_gate_sh", L.gate_sh, Mp, big_, Fs, 0, 0, true);
+        linear("gemm_up_sh", L.up_sh, Mp, big_, Fs, 0, 2, true);
+      }
     } else {
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
-      linear("gemm_gate_sh", L.gate_sh, Mp, big_, 2 * Fs, 0, 0, true);
-      linear("gemm_up_sh", L.up_sh, Mp, big_, 2 * Fs, Fs, 0, true);
+      if (Fs > 0) {
+        linear("gemm_gate_sh", L.gate_sh, Mp, big_, 2 * Fs, 0, 0, true);
+        linear("gemm_up_sh", L.up_sh, Mp, big_, 2 * Fs, Fs, 0, true);
+      }
     }
     if (gc_rl_) gc_route_set(rl, T, ldl);  // (tools/gemm_check.cpp: routings of its own, zero/gemm_check.h; null otherwise)
     // (ARC_XPREDICT: the next layer's router on this layer's input, engine_stream.h xpredict_*. The queue is in
@@ -395,7 +399,7 @@
     });
     if (xgpu) quant_h();
     // shared expert down: its quantized input replaces the FFN input in aq_ (the expert GEMM above has read it)
-    if (!g4 && !ink) {  // (Inkling: no shared expert)
+    if (!g4 && !ink && Fs > 0) {  // (Inkling 2, Mellum: no shared expert)
       int a32 = 1, gelu = 0;
       set_args(k_swiglu_, 0, gu, Fs, Mp, T, aq_, asc_, absum_, a32, fused, gelu);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};

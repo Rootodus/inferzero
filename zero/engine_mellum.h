@@ -85,7 +85,12 @@
     throw std::runtime_error("mellum: alloc_buffers_mellum not implemented yet (Phase 4)");
   }
   void run_layer_mellum(Layer& L, int T, int Mp) {
-    (void)L; (void)T; (void)Mp;
-    throw std::runtime_error("mellum: run_layer_mellum not implemented yet (Phase 5)");
+    // Mellum = Qwen3-style attention (RMSNorm, QK-norm, GQA, rope) + MoE FFN (all 28 layers).
+    // layer_attn dispatches to layer_qwen3_attn (hp.qwen3 = true): pre-norm + attention + residual into x_.
+    // layer_moe: pre-FFN norm (L.post_norm = ffn_norm.weight) + router + experts + residual into x_.
+    // SWA: layer_qwen3_attn's fa uses w=0 (full attention); for --bench-pp 1 (T=1) that is correct.
+    // For longer contexts, a SWA variant (win = hp.n_swa on hp.swa[il] layers) is needed later (Phase 6).
+    layer_attn(L, T, Mp);
+    layer_moe(L, T, Mp);
   }
   int ctx_bytes_mellum() const { return 0; }
