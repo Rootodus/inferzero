@@ -119,7 +119,12 @@
 #define TP 8
 #endif
 #elif defined(W8)
+#if defined(W8_TP8) && SC32 && TM >= 16
+// (-DW8_TP8: Xe-LP, the 32-byte-register kind with no 256-register mode: TP 16 spilled 3,008 / 13,408 bytes a thread)
+#define TP 8
+#else
 #define TP (SC32 && TM >= 16 ? 16 : 8)  // 27B prompt GEMM, IQ3: TP 16 +3-7 % vs one token at a time; 8 for 4 scales (16 spills)
+#endif
 #else
 #define TP 1  // native types: Q8_0 is already scheduled well, the K types spill with TP > 1
 #endif
