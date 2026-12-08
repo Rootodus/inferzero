@@ -1016,6 +1016,7 @@
     if (hp.gemma) return load_weights_gemma4();
     if (hp.ds41) return load_weights_ds41();
     if (hp.inkling) return load_weights_inkling();
+    if (hp.mellum) return load_weights_mellum();
     layers_.resize(le - lb);
     for (int il = lb; il < le; ++il) {
       Layer& L = layers_[il - lb];
