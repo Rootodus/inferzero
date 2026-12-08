@@ -21,6 +21,8 @@
     auto Fl = [&](const std::string& k, double def) { return (float)f_.get_float(a + "." + k, def); };
 
     hp.mellum = true;
+    hp.qwen3 = true;  // (Qwen3 attention pattern: uses ffn_norm.weight, load_attn for q/k/v/o, q_norm/k_norm)
+    hp.full_attn_interval = 1;  // (no DeltaNet layers; every layer is standard attention)
     hp.n_layer = I("block_count");
     hp.n_embd = I("embedding_length");
     hp.head_dim = I("attention.key_length");
@@ -78,9 +80,6 @@
       throw std::runtime_error("Mellum: the MTP / DFlash2 drafters and several GPUs are not supported yet");
 
     mellum_.loaded = true;
-  }
-  void load_weights_mellum() {
-    throw std::runtime_error("mellum: load_weights_mellum not implemented yet (Phase 3)");
   }
   void alloc_buffers_mellum() {
     throw std::runtime_error("mellum: alloc_buffers_mellum not implemented yet (Phase 4)");

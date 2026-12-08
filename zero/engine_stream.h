@@ -990,8 +990,8 @@
     const int E = hp.n_embd, NR = hp.router_rows();
     std::vector<float> v((size_t)NR * E, 0.0f);
     const GgufTensor& r = f_.get(p + "ffn_gate_inp.weight");
-    // (DeepSeek-V4.1: no shared-expert gate, its row stays zero; moe.cl ROUTE_DS sets the gate to 1)
-    const GgufTensor* sg = hp.ds41 ? f_.find(p + "ffn_gate_inp_shexp.weight") : &f_.get(p + "ffn_gate_inp_shexp.weight");
+    // (a model with no shared expert (DeepSeek-V4.1, Mellum): no gate row, the router's rows stay zero)
+    const GgufTensor* sg = f_.find(p + "ffn_gate_inp_shexp.weight");
     if (r.nelements() != (uint64_t)hp.n_expert * E || (sg && sg->nelements() != (uint64_t)E))
       throw std::runtime_error("unexpected MoE router shape");
     dequant_row(r.type, r.data, hp.n_expert * E, v.data());
@@ -1017,18 +1017,19 @@
       }
       L.router_bf16 = buf(bf.size() * 2, bf.data());
     }
-    const GgufTensor& tg = f_.get(p + "ffn_gate_shexp.weight");
-    const GgufTensor& tu = f_.get(p + "ffn_up_shexp.weight");
     const int Fs = hp.n_ff_shexp, NRP = rgu_rows();
-    if (tg.type == GGML_Q8_0 && tu.type == GGML_Q8_0 && E % 256 == 0 && tg.nelements() == (uint64_t)Fs * E &&
-        tu.nelements() == (uint64_t)Fs * E && !(w8_resident && !hp.moe)) {
+    // (a model with no shared expert: skip the shexp tensors entirely)
+    const GgufTensor* tg = Fs > 0 ? f_.find(p + "ffn_gate_shexp.weight") : nullptr;
+    const GgufTensor* tu = Fs > 0 ? f_.find(p + "ffn_up_shexp.weight") : nullptr;
+    if (tg && tu && tg->type == GGML_Q8_0 && tu->type == GGML_Q8_0 && E % 256 == 0 &&
+        tg->nelements() == (uint64_t)Fs * E && tu->nelements() == (uint64_t)Fs * E && !(w8_resident && !hp.moe)) {
       // router + shared-expert gate + up rows in one Q8_0 buffer: single tokens run one GEMV over all of them
       // (Layer::rgu); the three matrices are sub-buffers of it (stored once; their offsets are 512-byte aligned)
       const size_t rowb = (size_t)E / 32 * 34, sbr = (size_t)E / 256 * raw_padded_sb_bytes(GGML_Q8_0);
       std::vector<uint8_t> cat((size_t)(NRP + 2 * Fs) * rowb, 0);
       memcpy(cat.data(), q8.data(), q8.size());
-      memcpy(cat.data() + (size_t)NRP * rowb, tg.data, tg.nbytes);
-      memcpy(cat.data() + (size_t)(NRP + Fs) * rowb, tu.data, tu.nbytes);
+      memcpy(cat.data() + (size_t)NRP * rowb, tg->data, tg->nbytes);
+      memcpy(cat.data() + (size_t)(NRP + Fs) * rowb, tu->data, tu->nbytes);
       L.rgu.type = GGML_Q8_0;
       L.rgu.N = NRP + 2 * Fs;
       L.rgu.K = E;
@@ -1067,11 +1068,15 @@
       L.up_sh = view(NRP + Fs, Fs, weight_role(p + "ffn_up_shexp.weight"));
     } else {
       L.router = make_weight(GGML_Q8_0, q8.data(), q8.size(), NR, E, weight_role(p + "ffn_gate_inp.weight"));
-      L.gate_sh = load_w_pad(p + "ffn_gate_shexp.weight", Fs);
-      L.up_sh = load_w_pad(p + "ffn_up_shexp.weight", Fs);
+      if (tg && tu) {
+        L.gate_sh = load_w_pad(p + "ffn_gate_shexp.weight", Fs);
+        L.up_sh = load_w_pad(p + "ffn_up_shexp.weight", Fs);
+      }
     }
-    L.down_sh = load_w_pad(p + "ffn_down_shexp.weight", E);
-    if (L.gate_sh.N != Fs || L.down_sh.K != Fs) throw std::runtime_error("unexpected shared expert shape");
+    if (Fs > 0) {
+      L.down_sh = load_w_pad(p + "ffn_down_shexp.weight", E);
+      if (L.gate_sh.N != Fs || L.down_sh.K != Fs) throw std::runtime_error("unexpected shared expert shape");
+    }
     const char* names[3] = {"gate", "up", "down"};
     const uint64_t per_expert = (uint64_t)hp.n_ff_exp * E;  // weights of one expert matrix
     if (hp.moe_std) {
