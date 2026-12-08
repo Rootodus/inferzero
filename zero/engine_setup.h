@@ -591,9 +591,11 @@
     //  (MaineTim's B60, #121: 1,024 / 1,920 / 2,176 bytes a thread), and 0 without it; 2026-12-08)
     const bool tp_keep = (qtype == 102 || qtype == 103) && gemm_defaults().w8min_tp_keep && !grf.empty();
     const bool tp8 = (qtype == 100 || qtype == 101) && gemm_defaults().w8_tp8;
+    const bool tp4 = qtype == 100 && gemm_defaults().w8_tp4;
     return kernel("gemm", grf + "-DQTYPE=" + std::to_string(qtype) + (act32 ? " -DACT32" : "") +
                               (tmv != 16 ? " -DTM=" + std::to_string(tmv) : std::string()) +
                               (tp_keep ? " -DW8M_TP_KEEP" : "") + (tp8 ? " -DW8_TP8" : "") +
+                              (tp4 ? " -DW8_TP4" : "") +
                               xe2_cg_defs(cg) + gemm_extra() +
                               ((xmx < 0 ? xmx_ : xmx != 0) ? xmx_defs() + xe2_x2d() + xe2_wpf() : std::string()),
                   "gemm");

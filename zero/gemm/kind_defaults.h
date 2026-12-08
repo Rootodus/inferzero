@@ -169,6 +169,8 @@ struct GpuDefaults {
   // 256-register mode, where TP 16 spills (3,008 / 13,408 bytes a thread, #76). gemm.cl -DW8_TP8. The kinds with
   // 64-byte registers keep TP 16 (w8min_tp_keep's opposite)
   bool w8_tp8 = false;
+  // the W8 tile's QTYPE 100 (Q6_K) at TP 4: Xe-LP too (13,408 B/thread at TP 8, 4,320 at TP 4, #76). gemm.cl -DW8_TP4
+  bool w8_tp4 = false;
   bool moe_rg_kq = false;  // (KindEntry::moe_rg_kq)
   int moe_rg_th = 16;      // (KindEntry::moe_rg_th)
   int moe_rg_tm = 16;      // (KindEntry::moe_rg_tm)
@@ -208,6 +210,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.moe_grf128 = e.moe_grf128 && dpas;
   d.w8min_tp_keep = e.lanes16;
   d.w8_tp8 = k == Kind::XeLP;  // (Xe-LP only: the other 32-byte-register kind, Xe-LPG, has its own measured TP)
+  d.w8_tp4 = k == Kind::XeLP;
   d.moe_rg_kq = e.moe_rg_kq;
   d.moe_rg_th = e.moe_rg_th;
   d.moe_rg_tm = e.moe_rg_tm;
