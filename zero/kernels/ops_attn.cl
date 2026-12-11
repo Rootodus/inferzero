@@ -48,7 +48,7 @@ __global const float* src = isq ? row + hs * 512 : row + nh * 512 + (hs - nh) * 
   //  drivers report it)
 #pragma unroll
   for (int i = 0; i < 16; ++i) {
-    const float pvi = intel_sub_group_shuffle_xor(v[i], 2);
+    const float pvi = intel_sub_group_shuffle_xor(v[i], n_rot / 32);
     if (16 * lane < n_rot) {
       const int e = 16 * lane + i, fi = e % half_rot;
       int rp = rp_text;
