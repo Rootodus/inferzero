@@ -18,7 +18,12 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
   if (m >= M_valid) return;
   const bool isq = hs < nh;
   __global const float* row = qkv + (size_t)m * ldq;
-  __global const float* src = isq ? row + hs * 512 : row + nh * 512 + (hs - nh) * 256;
+  #ifdef MELLUM
+  // Mellum: [q (nh*256) | k (nkv*256) | v (nkv*256)], no gate.
+  __global const float* src = isq ? row + hs * 256 : row + nh * 256 + (hs - nh) * 256;
+#else
+__global const float* src = isq ? row + hs * 512 : row + nh * 512 + (hs - nh) * 256;
+#endif
   __global const float* nw = isq ? qn : kn;
   float v[16];
   float ss = 0.0f;
@@ -61,7 +66,11 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
 #pragma unroll
     for (int i = 0; i < 16; ++i) v[i] *= kq_scale;
   const int kvh = hs - nh;
-  __global const float* vs = row + nh * 512 + nkv * 256 + kvh * 256 + 16 * lane;
+  #ifdef MELLUM
+  __global const float* vs = row + nh * 256 + nkv * 256 + kvh * 256 + 16 * lane;
+#else
+__global const float* vs = row + nh * 512 + nkv * 256 + kvh * 256 + 16 * lane;
+#endif
   if (f32_attn) {  // f32 q and f16 K/V rows for attn_fa
     if (isq) {
 #pragma unroll

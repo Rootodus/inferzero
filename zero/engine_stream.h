@@ -1276,6 +1276,29 @@
         }
         L.q_norm = load_f32(p + "attn_q_norm.weight");
         L.k_norm = load_f32(p + "attn_k_norm.weight");
+        if (hp.mellum) {  // (Mellum: Qwen3 tensor names (attn_q/k/v, attn_q_norm/k_norm) but the int8 DP4a
+          // attention path of a standard Qwen35/DeepSeek MoE, not the float attention of Qwen3 dense. The KV cache
+          // is the int8 16-key-block form attn_prep writes; sized as the non-qwen3 else-path below sizes it.
+          // The float-attention branch right after this one allocates 64-byte stubs for kq/vq/ksc/vsc, which
+          // layer_mellum_attn's int8 attn_prep would write past: that was the "algoalgoal..." corruption.
+          const size_t kvb = (size_t)hp.n_head_kv * ctx * hp.head_dim * 2;
+          const size_t kvi = opt.attn_int8 ? kvb : 64;
+          const size_t scb = opt.attn_int8 ? (size_t)hp.n_head_kv * ctx * 4 : 64;
+          L.nkv = hp.n_head_kv;
+          L.hd = hp.head_dim;
+          L.cap = ctx;
+          L.i8 = opt.attn_int8;
+          L.kc = buf(opt.attn_int8 ? 64 : kvb);
+          L.vc = buf(opt.attn_int8 ? 64 : kvb);
+          L.kq = buf(kvi / 2);
+          L.vq = buf(kvi / 2);
+          L.ksc = buf(scb);
+          L.vsc = buf(scb);
+          for (cl_mem m : {L.kc, L.vc}) fill(m, opt.attn_int8 ? 64 : kvb);
+          for (cl_mem m : {L.kq, L.vq}) fill(m, kvi / 2);
+          for (cl_mem m : {L.ksc, L.vsc}) fill(m, scb);
+          return;
+        }
         if (hp.qwen3) {  // (float attention: f32 K / f16 V rows [kv head][ctx][hd], no int8 copy; see q2_init)
           const size_t kvb = (size_t)hp.n_head_kv * ctx * hp.head_dim;
           L.nkv = hp.n_head_kv;

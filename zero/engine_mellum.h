@@ -37,6 +37,16 @@
     hp.n_expert_used = I("expert_used_count");
     hp.n_ff_exp = I("expert_feed_forward_length");
     hp.n_ff = hp.n_ff_exp;
+    // (the fields the generic load_hparams() sets for qwen35moe; load_hparams_mellum returns before it.
+    //  n_ff_exp_pad = 0 makes layer_moe's moe_quant launch a zero-work-item grid: the expert activations
+    //  are never quantized, and the experts read stale/zero data, so the FFN contributes nothing and the
+    //  LM head locks onto a fixed set of rare-token attractors (Yield, firm, concentric, ...).
+    //  n_ff_shexp = 0 explicitly: Mellum has no shared expert, load_moe skips it, layer_moe skips the
+    //  gate/up/down_sh path. moe_std = true: standard GGUF expert tensors, already set above, pinned here
+    //  so the invariant is local to this block.)
+    hp.n_ff_exp_pad = padded_k(hp.n_ff_exp);
+    hp.n_ff_shexp = 0;
+    hp.moe_std = true;
 
     hp.n_swa = I("attention.sliding_window");
     hp.rope_base = 8192000.0f; // YaRN effective base for factor=16
@@ -80,7 +90,7 @@
   // Mellum attention: Qwen3 tensor layout (separate q/k/v with QK norms), but the standard int8 DP4a attention path.
   void layer_mellum_attn(Layer& L, int T, int Mp) {
     const int E = hp.n_embd, nh = hp.n_head, nkv = hp.n_head_kv, hd = hp.head_dim;
-    const int ldq = nh * hd * 2 + 2 * nkv * hd;
+    const int ldq = nh * hd + 2 * nkv * hd;  // Mellum: no gate; Q | K | V, not Q | gate | K | V
     const int a_in = act32_for(false);
     if (!L.wk.N) {
       rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
@@ -115,7 +125,7 @@
       float eps = hp.eps, theta_scale = std::pow(hp.rope_base, -2.0f / hp.n_rot), kq_scale = 1.0f / std::sqrt((float)hd);
       int p0 = pos, nr = hp.n_rot, cx = ctx, f32a = opt.attn_int8 ? 0 : 1, rs = rope_shift, ur = use_rpos_;
       struct alignas(16) Int4 { int x, y, z, w; } sect = {hp.rope_sect[0], hp.rope_sect[1], hp.rope_sect[2], hp.rope_sect[3]};
-      set_args(k_attn_prep_, 0, big_, ldq, nh, nkv, nullptr, nullptr, T, p0, eps, theta_scale, nr, kq_scale, qrope_,
+      set_args(k_attn_prep_, 0, big_, ldq, nh, nkv, L.q_norm, L.k_norm, T, p0, eps, theta_scale, nr, kq_scale, qrope_,
                L.kc, L.vc, cx, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, f32a, rs, rpos_ ? rpos_ : qsc_, ur, sect);
       size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)T}, lws[2] = {16, 1};
       run("attn_prep", k_attn_prep_, 2, gws, lws);

@@ -70,7 +70,7 @@
     }
     k_conv_upd_ = p("conv_state_update");
     k_gnorm_ = hp.hc ? kernel("ops", "-DGATE_SIGMOID", "gated_norm_quant") : kernel("ops", h8f_defs_, "gated_norm_quant");
-    k_attn_prep_ = kernel("ops", sb_opt(256), "attn_prep");
+    k_attn_prep_ = kernel("ops", sb_opt(256) + (hp.mellum ? " -DMELLUM" : ""), "attn_prep");
     k_attn_gate_ = kernel("ops", h8f_defs_, "attn_gate_quant");
     k_gdn_gates_ = p("gdn_gates");
     const std::string big = "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(gq());
