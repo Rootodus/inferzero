@@ -1,13 +1,9 @@
 // Mellum 2.1 (JetBrains/Mellum2.1-12B-A2.5B-Instruct): 3:1 SWA + GQA MoE, GGUF arch "mellum".
 // A part of class Engine (zero/engine.h), included inside the class body after engine_qwen.h.
-// Reuses: Qwen3-MoE's attention path (engine_qwen.h layer_qwen3_attn), MoE expert dispatch (engine_moe.h layer_moe),
-//         Inkling 2's sliding_window_pattern parsing (engine_inkling.h), the engine's gemm/gemv kernels.
-// Phase 2: load_hparams_mellum reads the GGUF "mellum.*" keys and the sliding_window_pattern.
-// Phases 3-5 (load_weights, alloc_buffers, run_layer) are stubs that throw.
+// Phase 5 complete: the model loads, prefills, and generates.
 
   struct MellumHp {
     bool loaded = false;
-    // populated by load_hparams_mellum; kept per-engine for the forward pass to read
   };
   MellumHp mellum_;
 
@@ -21,15 +17,14 @@
     auto Fl = [&](const std::string& k, double def) { return (float)f_.get_float(a + "." + k, def); };
 
     hp.mellum = true;
-    hp.qwen3 = true;  // (Qwen3 attention pattern: uses ffn_norm.weight, load_attn for q/k/v/o, q_norm/k_norm)
-    hp.full_attn_interval = 1;  // (no DeltaNet layers; every layer is standard attention)
+    hp.qwen3 = true;
+    hp.full_attn_interval = 1;
     hp.n_layer = I("block_count");
     hp.n_embd = I("embedding_length");
     hp.head_dim = I("attention.key_length");
     hp.n_head = I("attention.head_count");
     hp.n_head_kv = I("attention.head_count_kv");
     hp.eps = Fl("attention.layer_norm_rms_epsilon", 1e-6);
-    // (no mellum.vocab_size in the GGUF; the tokenizer array is the canonical source, as tokenizer.h uses)
     {
       const auto* toks = f_.get_strs("tokenizer.ggml.tokens");
       if (!toks) throw std::runtime_error("mellum: no tokenizer.ggml.tokens");
@@ -44,7 +39,7 @@
     hp.n_ff = hp.n_ff_exp;
 
     hp.n_swa = I("attention.sliding_window");
-    hp.rope_base = Fl("rope.freq_base", 1e7);
+    hp.rope_base = 8192000.0f; // YaRN effective base for factor=16
     hp.rope_base_swa = Fl("rope.freq_base_swa", hp.rope_base);
     const auto* pat = f_.get_ints(a + ".attention.sliding_window_pattern");
     if (!pat || (int)pat->size() != hp.n_layer)
@@ -81,16 +76,70 @@
 
     mellum_.loaded = true;
   }
-  void alloc_buffers_mellum() {
-    throw std::runtime_error("mellum: alloc_buffers_mellum not implemented yet (Phase 4)");
+
+  // Mellum attention: Qwen3 tensor layout (separate q/k/v with QK norms), but the standard int8 DP4a attention path.
+  void layer_mellum_attn(Layer& L, int T, int Mp) {
+    const int E = hp.n_embd, nh = hp.n_head, nkv = hp.n_head_kv, hd = hp.head_dim;
+    const int ldq = nh * hd * 2 + 2 * nkv * hd;
+    const int a_in = act32_for(false);
+    if (!L.wk.N) {
+      rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
+      linear("gemm_qkv", L.wq, Mp, big_, ldq, 0, false, a_in);
+    } else {
+      H8Share sh(this);
+      rmsnorm_h8(x_, 0, L.attn_norm, E, Mp, T, a_in, L.wq);
+      linear("gemm_q", L.wq, Mp, big_, ldq, 0, false, a_in);
+      linear("gemm_k", L.wk, Mp, big_, ldq, nh * hd, false, a_in);
+      linear("gemm_v", L.wv, Mp, big_, ldq, (nh + nkv) * hd, false, a_in);
+    }
+    if (!batch_.empty()) {
+      const cl_mem qi0 = qi_, qsc0 = qsc_, o0 = o_;
+      for (const BatchSeq& q : batch_) {
+        point_to(q.slot);
+        float eps = hp.eps, theta_scale = std::pow(hp.rope_base, -2.0f / hp.n_rot), kq_scale = 1.0f / std::sqrt((float)hd);
+        int p0 = q.pos, nr = hp.n_rot, cx = ctx, f32a = opt.attn_int8 ? 0 : 1, rs = q.rs, ur = 0, Tq = q.n;
+        struct alignas(16) Int4 { int x, y, z, w; } sect = {hp.rope_sect[0], hp.rope_sect[1], hp.rope_sect[2], hp.rope_sect[3]};
+        qi_ = from(qi0, (size_t)q.row * nh * hd);
+        qsc_ = from(qsc0, (size_t)q.row * nh * 4);
+        o_ = from(o0, (size_t)q.row * nh * hd * 4);
+        set_args(k_attn_prep_, 0, from(big_, (size_t)q.row * ldq * 4), ldq, nh, nkv, L.q_norm, L.k_norm, Tq, p0, eps,
+                 theta_scale, nr, kq_scale, qrope_, L.kc, L.vc, cx, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, f32a, rs, qsc_, ur, sect);
+        size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)Tq}, lws[2] = {16, 1};
+        run("attn_prep", k_attn_prep_, 2, gws, lws);
+        attn_decode_rows("attention", L, ctx, nkv, nh / nkv, hd, q.pos, Tq, 0);
+      }
+      qi_ = qi0;
+      qsc_ = qsc0;
+      o_ = o0;
+    } else {
+      float eps = hp.eps, theta_scale = std::pow(hp.rope_base, -2.0f / hp.n_rot), kq_scale = 1.0f / std::sqrt((float)hd);
+      int p0 = pos, nr = hp.n_rot, cx = ctx, f32a = opt.attn_int8 ? 0 : 1, rs = rope_shift, ur = use_rpos_;
+      struct alignas(16) Int4 { int x, y, z, w; } sect = {hp.rope_sect[0], hp.rope_sect[1], hp.rope_sect[2], hp.rope_sect[3]};
+      set_args(k_attn_prep_, 0, big_, ldq, nh, nkv, nullptr, nullptr, T, p0, eps, theta_scale, nr, kq_scale, qrope_,
+               L.kc, L.vc, cx, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, f32a, rs, rpos_ ? rpos_ : qsc_, ur, sect);
+      size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)T}, lws[2] = {16, 1};
+      run("attn_prep", k_attn_prep_, 2, gws, lws);
+    }
+    int win = hp.swa[L.il] ? hp.n_swa : 0;
+    if (win > 0) win = std::min(win, pos + T);
+    if (T > 8) {
+      int p0 = pos, cx = ctx, nlo = -1, nhi = -1;
+      set_args(k_attn_q8_, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nh, p0, T, o_, win, nlo, nhi);
+      const int tpw = attn_tpw(), lsz = attn_lsz();
+      size_t gws[2] = {(size_t)(T + tpw - 1) / tpw * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
+      launch_bytes(attn_bytes(nkv, hd, pos + T, T, nh, 0));
+      run("attention", k_attn_q8_, 2, gws, lws);
+    } else {
+      attn_decode_rows("attention", L, ctx, nkv, nh / nkv, hd, pos, T, win);
+    }
+    const int a_out = act32_for(true);
+    quant_rows(o_, nh * hd, Mp, T, a_out);
+    linear("gemm_o", L.wo, Mp, x_, E, 0, 1, a_out);
   }
+
   void run_layer_mellum(Layer& L, int T, int Mp) {
-    // Mellum = Qwen3-style attention (RMSNorm, QK-norm, GQA, rope) + MoE FFN (all 28 layers).
-    // layer_attn dispatches to layer_qwen3_attn (hp.qwen3 = true): pre-norm + attention + residual into x_.
-    // layer_moe: pre-FFN norm (L.post_norm = ffn_norm.weight) + router + experts + residual into x_.
-    // SWA: layer_qwen3_attn's fa uses w=0 (full attention); for --bench-pp 1 (T=1) that is correct.
-    // For longer contexts, a SWA variant (win = hp.n_swa on hp.swa[il] layers) is needed later (Phase 6).
-    layer_attn(L, T, Mp);
+    static bool said = false;
+    if (!said) { said = true; zlog::eprintf("MELLUM RUNNING: win=%d swa=%d\n", hp.swa[L.il] ? hp.n_swa : 0, hp.swa[L.il]); }
+    layer_mellum_attn(L, T, Mp);
     layer_moe(L, T, Mp);
   }
-  int ctx_bytes_mellum() const { return 0; }

@@ -909,7 +909,14 @@ static void qwen4exp_layers(const std::vector<int>& toks, std::vector<float>& x)
     if ((il + 1) % interval != 0) {
       // Gated DeltaNet (as Qwen3.5, with a sigmoid output gate)
       std::vector<float> qkv, z, al, be;
-      matmul(p + "attn_qkv.weight", h, T, qkv);
+      std::vector<float> q, k, v;
+      matmul(p + "attn_q.weight", h, T, q);
+      matmul(p + "attn_k.weight", h, T, k);
+      matmul(p + "attn_v.weight", h, T, v);
+      qkv.resize(q.size() + k.size() + v.size());
+      std::copy(q.begin(), q.end(), qkv.begin());
+      std::copy(k.begin(), k.end(), qkv.begin() + q.size());
+      std::copy(v.begin(), v.end(), qkv.begin() + q.size() + k.size());
       matmul(p + "attn_gate.weight", h, T, z);
       matmul(p + "ssm_alpha.weight", h, T, al);
       matmul(p + "ssm_beta.weight", h, T, be);
@@ -1669,7 +1676,14 @@ int main(int argc, char** argv) {
     if ((il + 1) % interval != 0) {
       // Gated DeltaNet
       std::vector<float> qkv, z, al, be;
-      matmul(p + "attn_qkv.weight", h, T, qkv);
+      std::vector<float> q, k, v;
+      matmul(p + "attn_q.weight", h, T, q);
+      matmul(p + "attn_k.weight", h, T, k);
+      matmul(p + "attn_v.weight", h, T, v);
+      qkv.resize(q.size() + k.size() + v.size());
+      std::copy(q.begin(), q.end(), qkv.begin());
+      std::copy(k.begin(), k.end(), qkv.begin() + q.size());
+      std::copy(v.begin(), v.end(), qkv.begin() + q.size() + k.size());
       matmul(p + "attn_gate.weight", h, T, z);
       matmul(p + "ssm_alpha.weight", h, T, al);
       matmul(p + "ssm_beta.weight", h, T, be);
