@@ -164,11 +164,16 @@
         }
       }
     }
+    // (dump only the prompt pass: 2 calls per layer, then off. Generate passes are T=1
+    //  and would append extra [1][E] records the reader does not expect.)
+    static std::vector<int> dbg_dumped;
+    if (dbg && (int)dbg_dumped.size() <= L.il) dbg_dumped.resize(L.il + 1, 0);
     auto dbg_dump = [&]() {
-      if (!dbg) return;
+      if (!dbg || dbg_dumped[L.il] >= 2) return;
       std::vector<float> buf((size_t)T * hp.n_embd);
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, x_, CL_TRUE, 0, buf.size() * 4, buf.data(), 0, nullptr, nullptr));
       fwrite(buf.data(), sizeof(float), buf.size(), dbg);
+      ++dbg_dumped[L.il];
     };
     layer_mellum_attn(L, T, Mp);
     dbg_dump();  // attn stage
