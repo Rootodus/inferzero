@@ -30,6 +30,7 @@
       if (!toks) throw std::runtime_error("mellum: no tokenizer.ggml.tokens");
       hp.n_vocab = (int)toks->size();
     }
+    hp.eos_token_id = (int)f_.get_int("tokenizer.ggml.eos_token_id", 1);
 
     hp.moe = true;
     hp.moe_std = true;
