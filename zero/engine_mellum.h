@@ -169,7 +169,7 @@
     static std::vector<int> dbg_dumped;
     if (dbg && (int)dbg_dumped.size() <= L.il) dbg_dumped.resize(L.il + 1, 0);
     auto dbg_dump = [&]() {
-      if (!dbg || dbg_dumped[L.il] >= 2) return;
+      if (!dbg) return;
       zlog::eprintf("ARC_DBG_MELLUM: layer %d T=%d dump #%d\n", L.il, T, dbg_dumped[L.il]);
       std::vector<float> buf((size_t)T * hp.n_embd);
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, x_, CL_TRUE, 0, buf.size() * 4, buf.data(), 0, nullptr, nullptr));

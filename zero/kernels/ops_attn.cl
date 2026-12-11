@@ -19,8 +19,8 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
   const bool isq = hs < nh;
   __global const float* row = qkv + (size_t)m * ldq;
   #ifdef MELLUM
-  // Mellum: [q (nh*256) | k (nkv*256) | v (nkv*256)], no gate.
-  __global const float* src = isq ? row + hs * 256 : row + nh * 256 + (hs - nh) * 256;
+  // Mellum: [q (nh*hd) | k (nkv*hd) | v (nkv*hd)], no gate. hd = 128, not 256.
+  __global const float* src = isq ? row + hs * 128 : row + nh * 128 + (hs - nh) * 128;
 #else
 __global const float* src = isq ? row + hs * 512 : row + nh * 512 + (hs - nh) * 256;
 #endif
@@ -67,7 +67,7 @@ __global const float* src = isq ? row + hs * 512 : row + nh * 512 + (hs - nh) * 
     for (int i = 0; i < 16; ++i) v[i] *= kq_scale;
   const int kvh = hs - nh;
   #ifdef MELLUM
-  __global const float* vs = row + nh * 256 + nkv * 256 + kvh * 256 + 16 * lane;
+  __global const float* vs = row + nh * 128 + nkv * 128 + kvh * 128 + 16 * lane;
 #else
 __global const float* vs = row + nh * 512 + nkv * 256 + kvh * 256 + 16 * lane;
 #endif
@@ -94,7 +94,11 @@ __global const float* vs = row + nh * 512 + nkv * 256 + kvh * 256 + 16 * lane;
 #pragma unroll
   for (int i = 0; i < 16; ++i) pk[i / 4] |= (uint)(convert_int_rte(v[i] * inv) & 0xFF) << (8 * (i % 4));
   if (isq) {
+    #ifdef MELLUM
+    vstore4((uint4)(pk[0], pk[1], pk[2], pk[3]), 0, (__global uint*)(qi + ((size_t)m * nh + hs) * 128 + 16 * lane));
+    #else
     vstore4((uint4)(pk[0], pk[1], pk[2], pk[3]), 0, (__global uint*)(qi + ((size_t)m * nh + hs) * 256 + 16 * lane));
+    #endif
     if (lane % (16 / SB) == 0) qsc[((size_t)m * nh + hs) * SB + lane / (16 / SB)] = amax / 127.0f;
     return;
   }
@@ -102,7 +106,11 @@ __global const float* vs = row + nh * 512 + nkv * 256 + kvh * 256 + 16 * lane;
   const size_t blk = (size_t)kvh * (ctx / 16) + pos / 16;
   const int kk = pos % 16;
 #pragma unroll
+  #ifdef MELLUM
+  for (int c = 0; c < 4; ++c) kq[(blk * 32 + 4 * lane + c) * 16 + kk] = pk[c];
+  #else
   for (int c = 0; c < 4; ++c) kq[(blk * 64 + 4 * lane + c) * 16 + kk] = pk[c];
+  #endif
   float vv[16], vmax = 0.0f;
 #pragma unroll
   for (int i = 0; i < 16; ++i) vv[i] = vs[i];
@@ -112,7 +120,11 @@ __global const float* vs = row + nh * 512 + nkv * 256 + kvh * 256 + 16 * lane;
   for (int o = 1; o < 16 / SB; o <<= 1) vmax = fmax(vmax, intel_sub_group_shuffle_xor(vmax, o));
   inv = vmax > 0.0f ? 127.0f / vmax : 0.0f;
 #pragma unroll
+  #ifdef MELLUM
+  for (int i = 0; i < 16; ++i) vq[(blk * 128 + 16 * lane + i) * 16 + kk] = (uchar)convert_int_rte(vv[i] * inv);
+  #else
   for (int i = 0; i < 16; ++i) vq[(blk * 256 + 16 * lane + i) * 16 + kk] = (uchar)convert_int_rte(vv[i] * inv);
+  #endif
   if (lane % (16 / SB) == 0) {  // scales [block][scale block][key]
     ksc[(blk * SB + lane / (16 / SB)) * 16 + kk] = amax / 127.0f;
     vsc[(blk * SB + lane / (16 / SB)) * 16 + kk] = vmax / 127.0f;
