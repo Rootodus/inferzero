@@ -1637,7 +1637,12 @@ int main(int argc, char** argv) {
   const int nh = hp("attention.head_count"), nkv = hp("attention.head_count_kv"), hd = hp("attention.key_length");
   // (Qwen3 dense, qwen3 / qwen3vl (Qwen3-ASR's text model): every layer full attention without the output gate, RoPE
   //  over the whole head, ffn_norm; M-RoPE with text positions only is plain RoPE)
-  const bool q3 = A == "qwen3" || A == "qwen3vl";
+  const bool q3 = A == "qwen3" || A == "qwen3vl" || A == "mellum";
+  // (Mellum: sliding-window attention on the layers its pattern marks. Qwen3 / Qwen3-VL have
+  //  no such key, so the SWA branch below is dead for them. The tiny model, and the real
+  //  Mellum2.1 GGUF, both carry the pattern.)
+  const int n_swa = hp("attention.sliding_window", 0);
+  const std::vector<int64_t>* swa_pat = F->get_ints(A + ".attention.sliding_window_pattern");
   const int nrot = hp("rope.dimension_count", q3 ? hd : -1), ds = hp("ssm.state_size", 0), nk = hp("ssm.group_count", 0),
             nv = hp("ssm.time_step_rank", 0);
   const int Di = hp("ssm.inner_size", 0), interval = q3 ? 1 : hp("full_attention_interval", 4);
@@ -1667,6 +1672,13 @@ int main(int argc, char** argv) {
   if (A == "qwen4exp") qwen4exp_layers(toks, x);
   if (A == "deepseek41") deepseek41_layers(toks, x);
   if (ink) inkling2_layers(toks, x);  // (x: the output norm's result)
+  // (REF_DUMP_Q3=file: the residual stream [T][E] f32 after each layer's attention and after its
+  //  FFN, header {n_layer, E, T, 0}. Used to compare against inferzero's ARC_DBG_MELLUM dump.)
+  FILE* fdump_q3 = getenv("REF_DUMP_Q3") ? fopen(getenv("REF_DUMP_Q3"), "wb") : nullptr;
+  if (fdump_q3) {
+    int hdr[4] = {nl, E, T, 0};
+    fwrite(hdr, sizeof(int), 4, fdump_q3);
+  }
   for (int il = 0; il < nl && A != "gemma4" && A != "qwen4exp" && A != "deepseek41" && !ink; ++il) {
     const std::string p = "blk." + std::to_string(il) + ".";
     auto an = vecf(p + "attn_norm.weight");
@@ -1825,12 +1837,15 @@ int main(int argc, char** argv) {
         for (int hh = 0; hh < nh; ++hh) {
           const int g = hh / (nh / nkv);
           std::vector<double> sc(t + 1);
+          const int u0 = (swa_pat && il < (int)swa_pat->size() && (*swa_pat)[il] && n_swa > 0)
+                             ? std::max(0, t - n_swa + 1) : 0;
           double mx = -1e300;
           for (int u = 0; u <= t; ++u) {
             double s = 0;
             for (int i = 0; i < hd; ++i) s += (double)q[((size_t)t * nh + hh) * hd + i] * kk[(size_t)u * nkv * hd + g * hd + i];
             sc[u] = s / std::sqrt((double)hd);
             if (!allow.empty() && !allow[(size_t)t * T + u]) sc[u] = -1e300;
+            if (u0 > 0 && u < u0) sc[u] = -1e300;  // (SWA: keys before the window are not seen)
             mx = std::max(mx, sc[u]);
           }
           double z = 0;
@@ -1846,30 +1861,39 @@ int main(int argc, char** argv) {
       matmul(p + "attn_output.weight", att, T, out);
     }
     for (size_t i = 0; i < x.size(); ++i) x[i] += out[i];
+    if (fdump_q3) fwrite(x.data(), sizeof(float), x.size(), fdump_q3);  // attn stage
     auto pn = vecf(p + (q3 ? "ffn_norm.weight" : "post_attention_norm.weight"));
     h = x;
     for (int t = 0; t < T; ++t) rmsnorm(&h[(size_t)t * E], E, pn.data(), eps);
     std::vector<float> g, u, d;
     const bool moe = A == "qwen35moe";
+    const bool is_mellum = A == "mellum";
     const std::string sfx = moe ? "_shexp.weight" : ".weight";  // MoE: the shared expert first
-    matmul(p + "ffn_gate" + sfx, h, T, g);
-    matmul(p + "ffn_up" + sfx, h, T, u);
-    for (size_t i = 0; i < g.size(); ++i) g[i] = silu(g[i]) * u[i];
-    matmul(p + "ffn_down" + sfx, g, T, d);
-    if (moe) {
+    if (!is_mellum) {  // (Mellum: no shared expert; the routed experts below fill d)
+      matmul(p + "ffn_gate" + sfx, h, T, g);
+      matmul(p + "ffn_up" + sfx, h, T, u);
+      for (size_t i = 0; i < g.size(); ++i) g[i] = silu(g[i]) * u[i];
+      matmul(p + "ffn_down" + sfx, g, T, d);
+    } else {
+      d.assign((size_t)T * E, 0.0f);
+    }
+    if (moe || is_mellum) {
       // sigmoid-gated shared expert + the top-k experts of the router softmax, weights renormalized
       const int NE = hp("expert_count"), NU = hp("expert_used_count"), Fe = hp("expert_feed_forward_length");
-      auto sgw = vecf(p + "ffn_gate_inp_shexp.weight");
+      std::vector<float> sgw;
+      if (moe) sgw = vecf(p + "ffn_gate_inp_shexp.weight");  // (Mellum: no shared-expert sigmoid gate)
       std::vector<float> rl;
       matmul(p + "ffn_gate_inp.weight", h, T, rl);
 #pragma omp parallel for
       for (int t = 0; t < T; ++t) {
         const float* ht = &h[(size_t)t * E];
-        double sg = 0;
-        for (int i = 0; i < E; ++i) sg += (double)sgw[i] * ht[i];
-        sg = 1.0 / (1.0 + std::exp(-sg));
         float* dt = &d[(size_t)t * E];
-        for (int i = 0; i < E; ++i) dt[i] *= (float)sg;
+        if (moe) {
+          double sg = 0;
+          for (int i = 0; i < E; ++i) sg += (double)sgw[i] * ht[i];
+          sg = 1.0 / (1.0 + std::exp(-sg));
+          for (int i = 0; i < E; ++i) dt[i] *= (float)sg;
+        }
         std::vector<int> id(NE);
         for (int i = 0; i < NE; ++i) id[i] = i;
         const float* l = &rl[(size_t)t * NE];
@@ -1889,8 +1913,10 @@ int main(int argc, char** argv) {
       }
     }
     for (size_t i = 0; i < x.size(); ++i) x[i] += d[i];
+    if (fdump_q3) fwrite(x.data(), sizeof(float), x.size(), fdump_q3);  // ffn stage
     zlog::eprintf("\rlayer %d/%d", il + 1, nl);
   }
+  if (fdump_q3) { fclose(fdump_q3); fdump_q3 = nullptr; }
   // (qwen4exp: no output norm, the final hyper-connection mixer is one)
   const std::vector<float> on = f.find("output_norm.weight") && !ink ? vecf("output_norm.weight") : std::vector<float>();
   auto out_norm = [&](float* v) { if (!on.empty()) rmsnorm(v, E, on.data(), eps); };

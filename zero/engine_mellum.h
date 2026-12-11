@@ -150,6 +150,28 @@
   void run_layer_mellum(Layer& L, int T, int Mp) {
     static bool said = false;
     if (!said) { said = true; zlog::eprintf("MELLUM RUNNING: win=%d swa=%d\n", hp.swa[L.il] ? hp.n_swa : 0, hp.swa[L.il]); }
+    // (ARC_DBG_MELLUM=file: the residual stream [T][E] f32 after each layer's attention and after
+    //  its FFN, header {n_layer, E, T, 0}, matching ref_forward's REF_DUMP_Q3.)
+    static FILE* dbg = nullptr;
+    static bool dbg_opened = false;
+    if (!dbg_opened) {
+      dbg_opened = true;
+      if (const char* p = getenv("ARC_DBG_MELLUM")) {
+        dbg = fopen(p, "wb");
+        if (dbg) {
+          int hdr[4] = {hp.n_layer, hp.n_embd, T, 0};
+          fwrite(hdr, sizeof(int), 4, dbg);
+        }
+      }
+    }
+    auto dbg_dump = [&]() {
+      if (!dbg) return;
+      std::vector<float> buf((size_t)T * hp.n_embd);
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, x_, CL_TRUE, 0, buf.size() * 4, buf.data(), 0, nullptr, nullptr));
+      fwrite(buf.data(), sizeof(float), buf.size(), dbg);
+    };
     layer_mellum_attn(L, T, Mp);
+    dbg_dump();  // attn stage
     layer_moe(L, T, Mp);
+    dbg_dump();  // ffn stage
   }
