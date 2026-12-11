@@ -150,8 +150,9 @@
   void run_layer_mellum(Layer& L, int T, int Mp) {
     static bool said = false;
     if (!said) { said = true; zlog::eprintf("MELLUM RUNNING: win=%d swa=%d\n", hp.swa[L.il] ? hp.n_swa : 0, hp.swa[L.il]); }
-    // (ARC_DBG_MELLUM=file: the residual stream [T][E] f32 after each layer's attention and after
-    //  its FFN, header {n_layer, E, T, 0}, matching ref_forward's REF_DUMP_Q3.)
+    // (ARC_DBG_MELLUM=file: per-call records. File header: 4 int32 = {n_layer, n_embd, 0, 0}.
+    //  Each call writes 4 int32 = {layer, stage, T, 0} then T*E f32. Stage 0 = after attention,
+    //  stage 1 = after FFN. The reader finds the T == prompt length record for each (layer, stage).)
     static FILE* dbg = nullptr;
     static bool dbg_opened = false;
     if (!dbg_opened) {
@@ -159,25 +160,21 @@
       if (const char* p = getenv("ARC_DBG_MELLUM")) {
         dbg = fopen(p, "wb");
         if (dbg) {
-          int hdr[4] = {hp.n_layer, hp.n_embd, T, 0};
+          int hdr[4] = {hp.n_layer, hp.n_embd, 0, 0};
           fwrite(hdr, sizeof(int), 4, dbg);
         }
       }
     }
-    // (dump only the prompt pass: 2 calls per layer, then off. Generate passes are T=1
-    //  and would append extra [1][E] records the reader does not expect.)
-    static std::vector<int> dbg_dumped;
-    if (dbg && (int)dbg_dumped.size() <= L.il) dbg_dumped.resize(L.il + 1, 0);
-    auto dbg_dump = [&]() {
+    auto dbg_dump = [&](int stage) {
       if (!dbg) return;
-      zlog::eprintf("ARC_DBG_MELLUM: layer %d T=%d dump #%d\n", L.il, T, dbg_dumped[L.il]);
       std::vector<float> buf((size_t)T * hp.n_embd);
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, x_, CL_TRUE, 0, buf.size() * 4, buf.data(), 0, nullptr, nullptr));
+      int rec[4] = {L.il, stage, T, 0};
+      fwrite(rec, sizeof(int), 4, dbg);
       fwrite(buf.data(), sizeof(float), buf.size(), dbg);
-      ++dbg_dumped[L.il];
     };
     layer_mellum_attn(L, T, Mp);
-    dbg_dump();  // attn stage
+    dbg_dump(0);  // attn stage
     layer_moe(L, T, Mp);
-    dbg_dump();  // ffn stage
+    dbg_dump(1);  // ffn stage
   }
