@@ -239,9 +239,12 @@ int main(int argc, char** argv) {
     w.arr("tokenizer.ggml.tokens", 8, toks);
     w.arr("tokenizer.ggml.token_type", 5, ttype);
     w.arr("tokenizer.ggml.merges", 8, std::vector<std::string>{});
+    w.str("tokenizer.ggml.pre", "default");  // (suppresses "missing pre-tokenizer" warning)
     w.u32("tokenizer.ggml.bos_token_id", 0);
     w.u32("tokenizer.ggml.eos_token_id", 1);
     w.u32("tokenizer.ggml.padding_token_id", 2);
+    w.b("tokenizer.ggml.add_bos_token", false);  // (raw ids: no auto-BOS prepended)
+    w.b("tokenizer.ggml.add_eos_token", false);
 
     auto mat = [&](int n_out, int n_in, double scale = 1.0) {
       F v((size_t)n_out * n_in);
